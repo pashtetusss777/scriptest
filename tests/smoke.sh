@@ -63,6 +63,14 @@ run_test deadline 'Лимит времени' 1 'touch transient.txt; sleep 5'
 [[ "${RESULTS[0]}" == 'speed-test|FAILED|'* &&
    "${RESULTS[1]}" == 'speed-test-fallback|OK|'* &&
    "${RESULTS[2]}" == 'deadline|TIMEOUT|'* ]] || die "Неверные итоги тестов."
+(
+  OUT="$(mktemp -d "$scratch/ipcheck-XXXXXX")" || exit 1
+  MAKE_PNG=0
+  RESULTS=()
+  run_test ipcheck 'IPQuality без IPv6' 5 'printf "\033[3mIP Checks Today: 1. Thanks for running xy scripts!\033[0m\n"; exit 1'
+  run_test ipcheck 'Незавершённый IPQuality' 5 'echo "IP QUALITY CHECK REPORT:"; exit 1'
+  [[ "${RESULTS[0]}" == 'ipcheck|OK|'* && "${RESULTS[1]}" == 'ipcheck|FAILED|'* ]]
+) || die "Неверный статус IPQuality при коде 1."
 grep -qF $'\033[38;5;208mORANGE\033[0m' "$OUT/speed-test-fallback.txt" ||
   die "Цвет 256-палитры не сохранился."
 grep -qF $'\033[38;2;10;20;30mTRUE\033[0m' "$OUT/speed-test-fallback.txt" ||

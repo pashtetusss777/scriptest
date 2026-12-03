@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.15"
+VERSION="0.3.16"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -751,6 +751,11 @@ run_test() {
   local elapsed=$((SECONDS - start))
   TESTS_ELAPSED=$((TESTS_ELAPSED + elapsed))
   duration="$(format_duration "$elapsed")"
+
+  # IPQuality оставляет код 1, если последняя проверка IPv6 пропущена.
+  if [[ "$id" == ipcheck && "$rc" -eq 1 ]] && grep -qF 'Thanks for running xy scripts!' "$log"; then
+    rc=0
+  fi
 
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     status="TIMEOUT"
