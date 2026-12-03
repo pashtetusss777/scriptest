@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.14"
+VERSION="0.3.15"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -853,20 +853,34 @@ select_tests() {
 # ----------------------------------------------------------------------------
 # Скриншоты
 # ----------------------------------------------------------------------------
-render_image() {
-  local input="$1" output="$2"
+render_image() (
+  local input="$1" output="$2" available budget current
   shift 2
+  if [ "$(uname -s)" = Linux ]; then
+    available="$(awk '$1 == "MemAvailable:" { print $2; exit }' /proc/meminfo 2>/dev/null)"
+    if [[ ! "$available" =~ ^[0-9]+$ ]] || (( available < 131072 )); then
+      printf '%s\n' 'Мало доступной памяти для рендера или её не удалось определить.' >&2
+      return 75
+    fi
+    # Ограничиваем приватную записываемую память Freeze, оставляя запас системе.
+    budget=$((available / 2))
+    current="$(ulimit -Sd)"
+    if [[ "$current" =~ ^[0-9]+$ ]] && (( current < budget )); then budget="$current"; fi
+    ulimit -d "$budget" || return 75
+    # Freeze 0.2.2 растягивает PNG в 4 раза, если обе стороны автоматические.
+    if (( budget < 2097152 )); then set -- "$@" --width 1280; fi
+  fi
   # --language ansi: freeze рисует текст с сохранением ANSI-цветов из лога.
   # GOMAXPROCS=1: у freeze 0.2.2 на многоядерных машинах изредка случается
   # SIGSEGV в рантайме Go — рендеру параллелизм всё равно не нужен.
   GOMAXPROCS=1 timeout_run 5 "${RENDER_TIMEOUT:-60}" "$FREEZE_BIN" - --output "$output" --language ansi --wrap 120 --font.family "$MONO_FONT" "$@" < "$input"
-}
+)
 
 render_pngs() {
   [ "$MAKE_PNG" -eq 1 ] || return 0
   [ -n "$FREEZE_BIN" ] && [ -x "$FREEZE_BIN" ] || { warn "freeze недоступен — пропускаю PNG."; return 0; }
 
-  local name f image message
+  local name f image message attempt rc ok_png
   local -a style=(--config full)
   if [ "$THEME" = light ]; then
     style=(--config base --theme monokailight --border.color '#d4d4d4' --border.width 1
@@ -876,33 +890,35 @@ render_pngs() {
     f="$OUT/$name"
     [ -s "$f" ] || continue
     image="${f%.txt}.png"
-    local attempt ok_png=0
-    for attempt in 1 2 3; do
-      if message="$(render_image "$f" "$image" "${style[@]}" 2>&1)" && [ -s "$image" ]; then
-        ok_png=1; break
+    info "Готовлю PNG: ${image##*/}"
+    ok_png=0
+    for attempt in 1 2 3 4 5 6; do
+      rc=0
+      message="$(render_image "$f" "$image" "${style[@]}" 2>&1)" || rc=$?
+      if (( rc == 0 )) && [ -s "$image" ]; then
+        ok_png=1
+        break
       fi
-      # Битую или пустую картинку в отчёт не берём: лучше оставить .txt,
-      # чем потерять текст теста из-за пустого PNG.
       rm -f -- "$image"
-      { [ "$attempt" -lt 3 ] && sleep 1; } || true
-    done
-    # Если freeze скачан нами и стабильно падает - бинарник с CDN мог быть
-    # битым: перекачиваем по контрольной сумме и пробуем ещё раз.
-    # FREEZE_NO_REDOWNLOAD - тестовый выключатель.
-    if (( ! ok_png )) && [ -n "$FREEZE_DIR" ] && [ -z "${FREEZE_NO_REDOWNLOAD:-}" ]; then
-      warn "freeze стабильно падает - перекачиваю бинарник."
-      rm -rf -- "$FREEZE_DIR"; FREEZE_DIR=""; FREEZE_BIN=""; MAKE_PNG=1
-      ensure_freeze
-      if [ -n "$FREEZE_BIN" ] && [ -x "$FREEZE_BIN" ]; then
-        for attempt in 1 2 3; do
-          if message="$(render_image "$f" "$image" "${style[@]}" 2>&1)" && [ -s "$image" ]; then
-            ok_png=1; break
-          fi
-          rm -f -- "$image"
-          { [ "$attempt" -lt 3 ] && sleep 1; } || true
-        done
+      if (( rc == 137 )); then
+        message="Freeze остановлен (SIGKILL); повтор мог бы снова исчерпать память"
+        break
       fi
-    fi
+      case "$message" in
+        *"out of memory"*|*"cannot allocate memory"*|*"Cannot allocate memory"*|*"memory allocation of "*|*"memory.grow"*) break ;;
+      esac
+      if (( rc == 75 || rc == 124 || rc == 130 || rc == 143 )); then break; fi
+      if (( attempt == 3 )); then
+        [ -n "$FREEZE_DIR" ] && [ -z "${FREEZE_NO_REDOWNLOAD:-}" ] || break
+        warn "freeze стабильно падает - перекачиваю бинарник."
+        rm -rf -- "$FREEZE_DIR"
+        FREEZE_DIR=""; FREEZE_BIN=""
+        ensure_freeze
+        [ "$MAKE_PNG" -eq 1 ] && [ -x "$FREEZE_BIN" ] || break
+      elif (( attempt < 6 )); then
+        sleep 1
+      fi
+    done
     if (( ! ok_png )); then
       warn "PNG для ${f##*/} не создан, исходник оставлен${message:+: ${message%%$'\n'*}}."
       continue

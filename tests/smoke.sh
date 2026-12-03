@@ -119,6 +119,18 @@ render_pngs sysinfo.txt
 [ -s "$OUT/sysinfo.txt" ] || die "После неудачи freeze потерян исходник."
 unset FREEZE_FAIL_FIRST FREEZE_FAIL_FILE FREEZE_NO_REDOWNLOAD
 REPORT_IMAGES=()
+# SIGKILL от OOM: не пробуем заново и не добавляем в ZIP недописанный PNG.
+(
+  render_image() {
+    printf 'attempt\n' >> "$scratch/oom-attempts"
+    printf 'partial PNG' > "$2"
+    return 137
+  }
+  ensure_freeze() { die "Freeze перекачивается после SIGKILL."; }
+  render_pngs sysinfo.txt
+  [[ "$(cat "$scratch/oom-attempts")" == attempt && ! -e "$OUT/sysinfo.png" &&
+     -s "$OUT/sysinfo.txt" && ${#REPORT_IMAGES[@]} -eq 0 ]]
+) || die "Рендер повторился после SIGKILL или испортил отчёт."
 render_pngs speed-test.txt speed-test-fallback.txt deadline.txt
 for id in speed-test speed-test-fallback deadline; do
   signature="$(od -An -tx1 -N8 "$OUT/$id.png" | tr -d ' \n')"
