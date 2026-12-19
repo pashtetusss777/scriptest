@@ -1,0 +1,125 @@
+package main
+
+import (
+	"bytes"
+	"image"
+	"image/png"
+	"strings"
+	"testing"
+)
+
+func renderSample(t *testing.T, themeName, version string) image.Image {
+	t.Helper()
+	var out bytes.Buffer
+	rows, cols, err := layout(strings.NewReader("\x1b[32mOK\x1b[0m 12.34\n\x1b[38;2;147;169;255mСиний\x1b[0m текст\n"), themes[themeName], version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := newRenderer(themes[themeName], rows, cols, 1, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(&out, newImage(r)); err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(&out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return img
+}
+
+func renderBytes(t *testing.T, themeName, version, text string) []byte {
+	t.Helper()
+	rows, cols, err := layout(strings.NewReader(text), themes[themeName], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := newRenderer(themes[themeName], rows, cols, 1, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := png.Encode(&out, newImage(r)); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func TestRenderOpaqueWithCanvas(t *testing.T) {
+	for _, name := range []string{"dark", "light"} {
+		img := renderSample(t, name, "0.3.21")
+		b := img.Bounds()
+		if b.Dx() < 300 || b.Dy() < 100 {
+			t.Fatalf("%s: слишком маленький PNG %v", name, b)
+		}
+		want := themes[name].canvas
+		for _, p := range [][2]int{{0, 0}, {b.Dx() - 1, 0}, {0, b.Dy() - 1}, {b.Dx() - 1, b.Dy() - 1}} {
+			r, g, bl, a := img.At(p[0], p[1]).RGBA()
+			if a != 0xffff {
+				t.Fatalf("%s: пиксель %v не непрозрачный: alpha=%d", name, p, a)
+			}
+			if uint8(r>>8) != want.R || uint8(g>>8) != want.G || uint8(bl>>8) != want.B {
+				t.Fatalf("%s: фон в %v не совпал: %d,%d,%d", name, p, r>>8, g>>8, bl>>8)
+			}
+		}
+	}
+}
+
+func TestRenderDrawsFooterAndText(t *testing.T) {
+	dark := themes["dark"]
+	img := renderSample(t, "dark", "0.3.21")
+	b := img.Bounds()
+
+	found := 0
+	for y := b.Dy() - 40; y < b.Dy(); y++ {
+		for x := 0; x < 200; x++ {
+			r, g, bl, _ := img.At(x, y).RGBA()
+			if uint8(r>>8) != dark.canvas.R || uint8(g>>8) != dark.canvas.G || uint8(bl>>8) != dark.canvas.B {
+				found++
+			}
+		}
+	}
+	if found < 50 {
+		t.Fatalf("внизу слева нет подписи версии: пикселей %d", found)
+	}
+
+	inWindow := false
+	for y := b.Dy() / 2; y < b.Dy()/2+40 && !inWindow; y++ {
+		for x := 60; x < 220; x++ {
+			r, g, bl, _ := img.At(x, y).RGBA()
+			if uint8(r>>8) != dark.window.R || uint8(g>>8) != dark.window.G || uint8(bl>>8) != dark.window.B {
+				inWindow = true
+				break
+			}
+		}
+	}
+	if !inWindow {
+		t.Fatal("в окне не нарисован текст")
+	}
+}
+
+func TestRenderVersionChangesImage(t *testing.T) {
+	if bytes.Equal(
+		renderBytes(t, "dark", "0.3.21", "текст\n"),
+		renderBytes(t, "dark", "0.3.22", "текст\n"),
+	) {
+		t.Fatal("версия в подписи не влияет на PNG")
+	}
+}
+
+func TestRenderDifferentTextDiffers(t *testing.T) {
+	if bytes.Equal(renderBytes(t, "dark", "0.3.21", "AAA\n"), renderBytes(t, "dark", "0.3.21", "WWW\n")) {
+		t.Fatal("разный текст даёт одинаковый PNG")
+	}
+}
+
+func TestLayoutRejectsHugeLog(t *testing.T) {
+	var b strings.Builder
+	for range maxRows + 1 {
+		b.WriteString("a\n")
+	}
+	if _, _, err := layout(strings.NewReader(b.String()), themes["dark"], ""); err == nil {
+		t.Fatal("слишком длинный лог принят")
+	}
+}
