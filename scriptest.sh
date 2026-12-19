@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.19"
+VERSION="0.3.20"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -820,7 +820,14 @@ run_test_by_id() {
     speed-ru)    run_test "$id" "$title" "$tmo" "wget -qO- bench.tlab.pw | bash" ;;
     speed-world) run_speed "$id" "$title" "$tmo" "wget -qO- bench.sh | bash" "wget -qO- speed.tlab.pw | bash" ;;
     yabs)        run_yabs ;;
-    geocheck)    run_test "$id" "$title" "$tmo" "curl -fsSL https://geocheck.ing | sh" ;;
+    geocheck)
+      # GeoCheck отключает цвета при записи в файл. В контейнер его лаунчер
+      # не передаёт переменные палитры, поэтому запускаем официальный бинарник.
+      local palette='15;0'
+      [[ "$THEME" == light ]] && palette='0;15'
+      run_test "$id" "$title" "$tmo" \
+        "curl -fsSL https://geocheck.ing | CLICOLOR_FORCE=1 COLORTERM=truecolor COLORFGBG='$palette' sh -s -- --runtime binary"
+      ;;
     sysbench)    run_sysbench ;;
     *) warn "Неизвестный тест: $id" ;;
   esac

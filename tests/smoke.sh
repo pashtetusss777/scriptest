@@ -113,6 +113,26 @@ run_test deadline 'Лимит времени' 1 'touch transient.txt; sleep 5'
   run_test ipcheck 'Незавершённый IPQuality' 5 'echo "IP QUALITY CHECK REPORT:"; exit 1'
   [[ "${RESULTS[0]}" == 'ipcheck|OK|'* && "${RESULTS[1]}" == 'ipcheck|FAILED|'* ]]
 ) || die "Неверный статус IPQuality при коде 1."
+(
+  OUT="$(mktemp -d "$scratch/geocheck-XXXXXX")" || exit 1
+  MAKE_PNG=0
+  # Подменяем только загрузку: проверяем окружение именно у sh после пайпа.
+  curl() {
+    [[ "$*" == '-fsSL https://geocheck.ing' ]] || return 1
+    cat <<'SH'
+[ "$*" = "--runtime binary" ] && [ "$CLICOLOR_FORCE" = 1 ] && [ "$COLORTERM" = truecolor ] || exit 1
+printf '\033[1;38;2;177;156;255mGeoCheck %s\033[m\n' "$COLORFGBG"
+SH
+  }
+  export -f curl
+  for THEME in dark light; do
+    palette='15;0'
+    [[ "$THEME" == light ]] && palette='0;15'
+    run_test_by_id geocheck > "$OUT/live"
+    expected=$'\033[1;38;2;177;156;255mGeoCheck '"$palette"$'\033[0m'
+    grep -qF "$expected" "$OUT/live" && grep -qF "$expected" "$OUT/geocheck.txt" || exit 1
+  done
+) || die "GeoCheck потерял цвета в терминале или логе."
 grep -qF $'\033[38;5;208mORANGE\033[0m' "$OUT/speed-test-fallback.txt" ||
   die "Цвет 256-палитры не сохранился."
 grep -qF $'\033[38;2;10;20;30mTRUE\033[0m' "$OUT/speed-test-fallback.txt" ||
