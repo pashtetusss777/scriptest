@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	columns  = 120
-	maxRows  = 1500
-	maxInput = 8 << 20
+	columns      = 120
+	tableColumns = 192
+	maxRows      = 1500
+	maxInput     = 8 << 20
 )
 
 func rgb(hex int) color.RGBA {
@@ -122,6 +123,8 @@ func layout(r io.Reader, t theme, version string) ([][]cell, int, error) {
 			}
 		}
 		rows = append(rows, nil)
+		limit := columns
+		start := true
 		for len(line) > 0 {
 			if line[0] == 0x1b {
 				line = skipEscape(line, &s, t)
@@ -135,8 +138,15 @@ func layout(r io.Reader, t theme, version string) ([][]cell, int, error) {
 			} else if ch < ' ' || ch == 0x7f {
 				continue
 			}
+			// Широкие таблицы GeoCheck: правая рамка должна остаться в той же строке.
+			if start && ch != ' ' {
+				start = false
+				if strings.ContainsRune("╭╰┌└├│", ch) {
+					limit = tableColumns
+				}
+			}
 			for range repeat {
-				if len(rows[len(rows)-1]) == columns {
+				if len(rows[len(rows)-1]) == limit {
 					rows = append(rows, nil)
 				}
 				if len(rows) > maxRows {

@@ -6,7 +6,7 @@ source ./scriptest.sh
 (
   for ONLY in '' __all__; do
     select_tests
-    [[ " ${SELECTED[*]} " == *' geocheck '* ]] || exit 1
+    [[ "${SELECTED[*]}" == 'ipcheck ipregion dpi insta speed-ru speed-world yabs geocheck rkn' ]] || exit 1
     SKIP=geocheck select_tests
     [[ " ${SELECTED[*]} " != *' geocheck '* ]] || exit 1
   done
@@ -33,6 +33,15 @@ source ./scriptest.sh
   choose_tests
   [[ "${SELECTED[*]}" == 'sysbench steal net-quality' && "$STRICT" == 1 ]]
 ) || die "Ошибка выбора быстрого режима или --skip."
+(
+  choose_tests <<< t >/dev/null
+  [[ "${SELECTED[*]}" == 'sysbench ipcheck ipregion speed-ru speed-world steal rkn' && -z "$ONLY" ]] || exit 1
+  choose_tests <<< '13,1' >/dev/null
+  [[ "${SELECTED[*]}" == 'rkn sysbench' ]] || exit 1
+  parse_flags --telegram --skip speed-ru,rkn
+  choose_tests
+  [[ "${SELECTED[*]}" == 'sysbench ipcheck ipregion speed-world steal' ]]
+) || die "Неверный набор Telegram-тестов."
 bash scriptest.sh --banner | grep -qF "scriptest v$VERSION" || die "Нет баннера."
 (
   out="$(choose_tests <<< $'99\n1' 2>&1)"
@@ -55,6 +64,20 @@ printf '0\nq\n' | timeout 10 script -qec 'cat scriptest.sh | bash' /dev/null > "
 grep -qF $'\033[32mВКЛ\033[0m' "$scratch/toggle-menu" &&
   grep -qF $'\033[31mВЫКЛ\033[0m' "$scratch/toggle-menu" ||
   die "В меню ВКЛ должно быть зелёным, а ВЫКЛ — красным."
+cat > "$scratch/rounds.sh" <<'SH'
+source ./scriptest.sh
+install_deps() { :; }
+curl() { echo 203.0.113.1; }
+run_test_by_id() { run_test "$1" 'тест' 5 'echo sample'; }
+main --no-png --workdir "$SMOKE_DIR/rounds"
+SH
+printf '1\n13\nq\n' | timeout 12 script -qec 'bash "$TMPDIR/rounds.sh"' /dev/null > "$scratch/rounds.log" ||
+  die "Меню потребовало Enter между тестами."
+[[ $(grep -c 'Доступные тесты' "$scratch/rounds.log") == 3 &&
+   -s "$scratch/rounds/sysbench.txt" ]] &&
+  grep -qF sample "$scratch"/rounds/scriptest-*/rkn.txt &&
+  grep -qF "Успешно: 1/1 · $scratch/rounds" "$scratch/rounds.log" ||
+  die "Повторный прогон из меню потерял отчёт или путь к нему."
 (
   OUT="$scratch/text"
   mkdir "$OUT" || exit 1
@@ -120,6 +143,7 @@ SH
   run_test stdbuf 'Сломанный stdbuf' 5 'echo STDBUF_OK_LINE'
   [[ "${RESULTS[0]}" == 'stdbuf|OK|'* ]] || exit 1
   grep -qxF STDBUF_OK_LINE "$OUT/stdbuf.txt" || exit 1
+  [[ "$(head -1 "$OUT/stdbuf.txt")" == STDBUF_OK_LINE ]] || exit 1
   ! grep -qF '====' "$OUT/stdbuf.txt" || exit 1
   ! grep -qF 'ERROR: ld.so' "$OUT/stdbuf.txt" || exit 1
 ) || die "Сломанный stdbuf попал в лог теста."
@@ -129,7 +153,6 @@ cat > "$scratch/interrupt.sh" <<'SH'
 source ./scriptest.sh
 OUT="$TMPDIR/отчёт с пробелами"
 SYSINFO_FILE="$OUT/sysinfo.txt"
-# В шапке лога заявлен лимит 30 секунд, но его фактическое прерывание проверяется выше.
 run_speed interrupt interrupt 30 'trap "" INT TERM; echo $$ > "$SMOKE_DIR/ready"; exec sleep 30' 'touch "$SMOKE_DIR/fallback"'
 RESULTS=()
 REPORT_LOGS=(sysinfo.txt)
@@ -251,6 +274,7 @@ chmod +x "$ipcheck_stub"
   for fam in v4 v6; do
     log="$OUT/ipcheck-$fam.txt"
     grep -qF 'IP QUALITY CHECK REPORT' "$log" || exit 3
+    ! grep -qF 'IP Check Place —' "$log" || exit 3
     grep -qF '[scriptest] OK · ' "$log" || exit 4
     ! grep -qF 'SPONSOR SPAM' "$log" || exit 5
     ! grep -qF 'progress' "$log" || exit 6
@@ -297,6 +321,48 @@ chmod +x "$ipcheck_stub"
   [[ "${RESULTS[0]}" == 'ipcheck|PARTIAL|'* ]]
 ) || die "IP Check Place пропустил IPv6 по таймауту без PARTIAL."
 (
+  OUT="$(mktemp -d "$scratch/rkn-XXXXXX")" || exit 1
+  MAKE_PNG=0
+  RESULTS=()
+  rkn-check() {
+    [[ "$*" == --no-self-info ]] || return 1
+    printf "=====\n  RKN Block Checker\n=====\n  couldn't fetch IP info\n-----\n"
+    printf 'Whitelist (should always work)\n  sample   ✓ OK   200  [🇳🇱 NL]  \n'
+    printf '  Whitelist: 1/1 working\n  Blacklist: 0/1 open, 1/1 blocked\n'
+  }
+  export -f rkn-check
+  run_test_by_id rkn
+  [[ "${RESULTS[0]}" == 'rkn|OK|'* ]] && grep -qF '[NL]' "$OUT/rkn.txt" &&
+    ! grep -Eq 'fetch IP info|=====|RKN Block Checker' "$OUT/rkn.txt" || exit 1
+  rkn-check() { echo 'incomplete'; }
+  run_test_by_id rkn
+  [[ "${RESULTS[1]}" == 'rkn|FAILED|'* ]]
+) || die "RKN: ошибка обработки заголовка или неполного отчёта."
+(
+  OUT="$(mktemp -d "$scratch/rkn-pip-XXXXXX")" || exit 1
+  MAKE_PNG=0
+  RESULTS=()
+  # Проверяем временную установку без обращения к PyPI и системному Python.
+  command() {
+    [[ "$*" != '-v rkn-check' ]] || return 1
+    builtin command "$@"
+  }
+  python3() {
+    case "$*" in
+      -c*) return 0 ;;
+      "-m pip install "*"--target $PWD/packages rkn-block-checker==0.6.0")
+        mkdir "$PWD/packages" ;;
+      "-m rkn_checker --no-self-info")
+        [[ "$PYTHONPATH" == "$PWD/packages" && -d "$PYTHONPATH" ]] || return 1
+        printf '  Whitelist: 1/1 working\n  Blacklist: 0/1 open, 1/1 blocked\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  export -f command python3
+  run_test_by_id rkn
+  [[ "${RESULTS[0]}" == 'rkn|OK|'* ]] && ! compgen -G "$OUT/.bench-*" >/dev/null
+) || die "RKN: временная установка или очистка пакетов не сработала."
+(
   OUT="$(mktemp -d "$scratch/geocheck-XXXXXX")" || exit 1
   MAKE_PNG=0
   # Подменяем только загрузку: проверяем окружение у sh.
@@ -328,7 +394,8 @@ SH
   [[ ! -e "$OUT/geocheck.txt" && ! -e "$OUT/.geocheck-full.txt" ]] || exit 3
   for p in 1 2 3; do
     log="$OUT/geocheck-$p.txt"
-    grep -qF "GeoCheck — геолокация IP · часть $p/3" "$log" || exit 4
+    tail -1 "$log" | grep -qF "часть $p/3" || exit 4
+    ! grep -qF 'GeoCheck —' "$log" || exit 4
     grep -qF '[scriptest] OK · ' "$log" || exit 5
     ! grep -qF '====' "$log" || exit 6
   done
@@ -340,9 +407,9 @@ SH
 (
   OUT="$(mktemp -d "$scratch/geo-sparse-XXXXXX")" || exit 1
   seq 150 | sed '5s/.*//;145s/.*//' > "$OUT/raw"
-  write_geocheck_parts "$OUT/raw" geo OK 00:01
+  write_geocheck_parts "$OUT/raw" OK 00:01
   for f in "$OUT"/geocheck-*.txt; do
-    [[ $(wc -l < "$f") == 54 ]] || exit 1
+    [[ $(wc -l < "$f") == 52 ]] || exit 1
   done
 ) || die "Далёкие пустые строки нарушили разбиение GeoCheck."
 grep -qF $'\033[38;5;208mORANGE\033[0m' "$OUT/speed-test-fallback.txt" ||

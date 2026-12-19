@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.4.0"
+VERSION="0.4.1"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -91,6 +91,7 @@ MAKE_PNG=1
 MAKE_ZIP=1
 STRICT=0
 QUICK_TESTS="sysbench,steal,ram,net-quality"
+TELEGRAM_TESTS="sysbench,ipcheck,ipregion,speed-ru,speed-world,steal,rkn"
 ASK_BBR=0
 TEST_NO=0
 TEST_TOTAL=0
@@ -118,6 +119,7 @@ TESTS=(
   "steal|CPU Steal — время ожидания процессора у гипервизора|15"
   "ram|RAM — чтение и запись памяти|30"
   "net-quality|Network Quality — задержка, джиттер и потери|45"
+  "rkn|RKN Block Checker — проверка блокировок РКН|300"
 )
 
 # test_field <id> title|tmo — достать поле теста из TESTS
@@ -146,8 +148,9 @@ scriptest v$VERSION — мульти-тест VPS / VDS / Dedicated
   scriptest.sh [опции]
 
 Опции:
-  -a, --all              запустить все тесты (в терминале спросит про BBR)
+  -a, --all              все основные тесты без быстрых (в терминале спросит про BBR)
   -f, --quick            быстрая проверка: $QUICK_TESTS
+      --telegram         Telegram-тесты: $TELEGRAM_TESTS
   -o, --only <ids>       только выбранные тесты (через запятую), например: --only sysbench,yabs
   -s, --skip <ids>       пропустить указанные тесты
   -l, --list             показать список тестов и выйти
@@ -171,6 +174,7 @@ parse_flags() {
     case "$1" in
       -a|--all)     ONLY="__all__"; shift ;;
       -f|--quick)   ONLY="$QUICK_TESTS"; shift ;;
+      --telegram)   ONLY="$TELEGRAM_TESTS"; shift ;;
       --strict)     STRICT=1; shift ;;
       --banner)     print_banner; exit 0 ;;
       -o|--only)    need_arg "$@"; ONLY="$2"; shift 2 ;;
@@ -188,13 +192,14 @@ parse_flags() {
 }
 
 list_tests() {
-  local i=1
+  local i=1 t id title tmo
   printf '%s\n' "Доступные тесты:"
   for t in "${TESTS[@]}"; do
     IFS='|' read -r id title tmo <<< "$t"
     printf '  %2d) %s\n' "$i" "$title"
     i=$((i+1))
   done
+  printf '\n  --all: основные тесты без быстрых\n  --quick: %s\n  --telegram: %s\n' "$QUICK_TESTS" "$TELEGRAM_TESTS"
 }
 
 # ----------------------------------------------------------------------------
@@ -396,7 +401,7 @@ detect_pkg() {
 }
 
 install_deps() {
-  local cmd pkg id need_sysbench=0
+  local cmd pkg id need_sysbench=0 need_pip=0
   local -a commands=(curl timeout) need=() install=()
   (( MAKE_PNG && MAKE_ZIP )) && commands+=(zip unzip)
   for id in "${SELECTED[@]}"; do
@@ -404,6 +409,10 @@ install_deps() {
       sysbench|ram) command -v sysbench >/dev/null || need_sysbench=1 ;;
       net-quality) commands+=(ping) ;;
       geocheck) commands+=(tar) ;;
+      rkn)
+        if ! command -v rkn-check >/dev/null && ! python3 -m pip --version >/dev/null 2>&1; then
+          need_pip=1
+        fi ;;
       ipcheck|ipregion|dpi|insta|speed-*|yabs) commands+=(wget jq bc nc dig ip) ;;
     esac
   done
@@ -420,7 +429,7 @@ install_deps() {
     [[ " ${need[*]} " == *" $pkg "* ]] || need+=("$pkg")
   done
   [[ "$PKG" == pacman ]] && need_sysbench=0
-  (( ${#need[@]} || need_sysbench )) || return 0
+  (( ${#need[@]} || need_sysbench || need_pip )) || return 0
   case "$PKG" in
     apt) install=(apt-get install -y)
       $SUDO apt-get update -y >/dev/null 2>&1 || warn "Не удалось обновить индекс apt." ;;
@@ -439,6 +448,14 @@ install_deps() {
       $SUDO "${install[@]}" epel-release >/dev/null 2>&1 || true
     fi
     $SUDO "${install[@]}" sysbench >/dev/null 2>&1 || warn "Не удалось установить sysbench."
+  fi
+  if (( need_pip )); then
+    case "$PKG" in
+      apk) pkg=py3-pip ;;
+      pacman) pkg=python-pip ;;
+      *) pkg=python3-pip ;;
+    esac
+    $SUDO "${install[@]}" "$pkg" >/dev/null 2>&1 || warn "Не удалось установить $pkg для RKN."
   fi
 }
 
@@ -471,14 +488,14 @@ ensure_renderer() {
   case "$os/$arch" in
     Linux/x86_64)
       asset=scriptest-render-linux-amd64
-      hash=0eb70c25ed434a43a9341186a0c96a07753477e343a23b87a7a968a2ac77beb6 ;;
+      hash=84b61e691dde8eab99c013a892cd8f481d9f778d44dd23b93f2079db5555d0d6 ;;
     Linux/aarch64|Linux/arm64)
       asset=scriptest-render-linux-arm64
-      hash=4292ba810a41efb1614545451e83d883cb54b463c270c3dfb001373c5b8b9b27 ;;
+      hash=161c99431623bb768dc7e4ad5e7b43633c784dc8195e81f7cf2e508e1de0aa48 ;;
     *) warn "Нет рендерера для $os/$arch. Оставлю текстовые логи."; return 1 ;;
   esac
   RENDER_DIR="$(mktemp -d)" || return 1
-  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v2/$asset"
+  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v3/$asset"
   info "Готовлю рендерер ($os/$arch)..."
   if ! curl -fsSL --retry 1 --max-time 120 "$url" -o "$RENDER_DIR/render"; then
     cleanup_renderer
@@ -691,10 +708,6 @@ stdbuf_ok() {
   [ "$STDBUF_OK" = 1 ]
 }
 
-write_log_header() {
-  printf '  %s\n\n' "$2" > "$1" || die "Не удалось записать $1"
-}
-
 # run_job <id> <label> <timeout> <cmd> <log>
 # Запускает тест в отдельной группе, показывает живой вывод и дописывает
 # очищенный вывод в лог. Код возврата — код теста (125 — сбой запуска/лога).
@@ -756,30 +769,25 @@ announce_result() {
 # run_test <id> <title> <timeout> <command>
 run_test() {
   local id="$1" title="$2" tmo="$3" cmd="$4"
-  local log="$OUT/$id.txt" body="$OUT/.$id-body.txt" start duration status rc
+  local log="$OUT/$id.txt" start duration status rc
 
-  # Лог содержит только заголовок теста и его вывод: шапка с характеристиками
-  # сервера - отдельный скрин sysinfo.png, дублировать её перед каждым тестом не нужно.
-  : > "$body" || die "Не удалось подготовить $body"
+  : > "$log" || die "Не удалось подготовить $log"
   info ">> $title (лимит $(format_duration "$tmo"))"
   start=$SECONDS
   local label="$title"
   if [ "${TEST_TOTAL:-0}" -gt 0 ]; then
     label="[$TEST_NO/$TEST_TOTAL] ${title%% — *}"
   fi
-  run_job "$id" "$label" "$tmo" "$cmd" "$body"
+  run_job "$id" "$label" "$tmo" "$cmd" "$log"
   rc=$?
-  if (( rc == 130 )); then rm -f -- "$body"; exit 130; fi
-  if (( rc == 125 )); then rm -f -- "$body"; die "Не удалось запустить тест или сохранить вывод в $log"; fi
+  if (( rc == 130 )); then rm -f -- "$log"; exit 130; fi
+  if (( rc == 125 )); then die "Не удалось запустить тест или сохранить вывод в $log"; fi
   local elapsed=$((SECONDS - start))
   TESTS_ELAPSED=$((TESTS_ELAPSED + elapsed))
   duration="$(format_duration "$elapsed")"
-  status="$(status_from_rc "$rc" "$body")"
+  status="$(status_from_rc "$rc" "$log")"
   if [[ "$id" == net-quality && "$rc" == 3 ]]; then status=PARTIAL; fi
   announce_result "$id" "$rc" "$status" "$duration"
-  write_log_header "$log" "$title"
-  cat "$body" >> "$log" || { rm -f -- "$body"; die "Не удалось записать $log"; }
-  rm -f -- "$body"
   printf '\n[scriptest] %s · %s\n' "$status" "$duration" >> "$log" ||
     die "Не удалось дописать $log"
   [[ " ${REPORT_LOGS[*]} " == *" $id.txt "* ]] || REPORT_LOGS+=("$id.txt")
@@ -805,7 +813,7 @@ run_ipcheck() {
       break
     fi
     log="$OUT/ipcheck-$fam.txt"
-    write_log_header "$log" "$title · $name"
+    : > "$log" || die "Не удалось подготовить $log"
     label="${title%% — *} — $name"
     if [ "${TEST_TOTAL:-0}" -gt 0 ]; then
       label="[$TEST_NO/$TEST_TOTAL] $label"
@@ -871,7 +879,7 @@ run_ipcheck() {
 # GeoCheck печатает длинный отчёт: режем его на 2-3 скриншота по пустым
 # строкам между смысловыми блоками, чтобы не рвать таблицы посередине.
 write_geocheck_parts() {
-  local src="$1" title="$2" status="$3" duration="$4"
+  local src="$1" status="$2" duration="$3" part=""
   local -a lines=() cuts=() logs=()
   local total parts p i b target best bestdist lo hi start end n log blanks base
   mapfile -t lines < "$src" || true
@@ -910,18 +918,18 @@ write_geocheck_parts() {
     if (( p == parts )); then end=$total; else end=${cuts[p-1]}; fi
     if (( parts == 1 )); then
       base="geocheck.txt"
-      write_log_header "$OUT/$base" "$title"
     else
       base="geocheck-$p.txt"
-      write_log_header "$OUT/$base" "$title · часть $p/$parts"
+      part=" · часть $p/$parts"
     fi
     log="$OUT/$base"
+    : > "$log" || die "Не удалось подготовить $log"
     if (( end >= start )); then
       for ((i=start; i<=end; i++)); do
         printf '%s\n' "${lines[i-1]}"
       done >> "$log" || die "Не удалось записать $log"
     fi
-    printf '\n[scriptest] %s · %s\n' "$status" "$duration" >> "$log" ||
+    printf '\n[scriptest] %s · %s%s\n' "$status" "$duration" "$part" >> "$log" ||
       die "Не удалось дописать $log"
     logs+=("$base")
     start=$(( end + 1 ))
@@ -949,7 +957,7 @@ run_geocheck() {
   duration="$(format_duration "$elapsed")"
   status="$(status_from_rc "$rc" "$full")"
   announce_result geocheck "$rc" "$status" "$duration"
-  write_geocheck_parts "$full" "$title" "$status" "$duration"
+  write_geocheck_parts "$full" "$status" "$duration"
   for log in ${GEOCHECK_LOGS[@]+"${GEOCHECK_LOGS[@]}"}; do
     [[ " ${REPORT_LOGS[*]:-} " == *" $log "* ]] || REPORT_LOGS+=("$log")
   done
@@ -1001,7 +1009,6 @@ bench_steal() {
 bench_ram() {
   export LC_ALL=C
   local op
-  echo '  sysbench · 1 поток · блок 32 МиБ · до 3 с на операцию'
   for op in read write; do
     sysbench memory --threads=1 --memory-block-size=32M --memory-total-size=4096G \
       --time=3 --memory-oper="$op" run |
@@ -1012,12 +1019,12 @@ bench_ram() {
         }
         END {if(!rate) exit 1}' || { echo "Не удалось измерить $op."; return 1; }
   done
+  echo '  sysbench · 1 поток · блок 32 МиБ · до 3 с на операцию'
 }
 
 bench_quality() {
   export LC_ALL=C
   local node host city replies=0 raw
-  echo '  ICMP · 10 пакетов на узел · средний RTT, джиттер, потери'
   for node in fsn1:Фалькенштайн ash:Ашберн sin:Сингапур; do
     host="${node%:*}-speed.hetzner.com"
     city="${node#*:}"
@@ -1039,8 +1046,39 @@ bench_quality() {
       printf '  %s  N/A · недостаточно ответов (%s)\n' "$city" "$host"
     fi
   done
+  echo '  ICMP · 10 пакетов на узел · средний RTT, джиттер, потери'
   (( replies > 0 )) || { echo 'Проверь DNS и доступность ICMP.'; return 1; }
   (( replies == 3 )) || return 3
+}
+
+bench_rkn() {
+  local -a checker=(rkn-check)
+  export PYTHONUTF8=1 PYTHONUNBUFFERED=1 NO_COLOR=1
+  if ! command -v rkn-check >/dev/null; then
+    if ! python3 -c 'import sys; sys.exit(sys.version_info < (3,10))' 2>/dev/null; then
+      echo 'Для RKN Block Checker нужен Python 3.10+ или установленный rkn-check.'
+      return 1
+    fi
+    # run_job удалит пакет вместе с рабочей папкой теста.
+    PIP_ROOT_USER_ACTION=ignore python3 -m pip install -q --disable-pip-version-check --no-input --no-cache-dir \
+      --only-binary=:all: --target "$PWD/packages" rkn-block-checker==0.6.0 || return 1
+    export PYTHONPATH="$PWD/packages"
+    checker=(python3 -m rkn_checker)
+  fi
+  # При --no-self-info версия 0.6.0 всё равно печатает ошибку получения IP в шапке.
+  "${checker[@]}" --no-self-info | awk '
+    /^=+$/ || /fetch IP info$/ || /^  RKN Block Checker$/ {next}
+    !started && (/^[- ]+$/ || !NF) {next}
+    {
+      started=1
+      if (/\[[^]]+ [A-Z][A-Z]\][ ]*$/) sub(/\[[^] ]+ /, "[")
+      if (/^  (Whitelist:|Blacklist:)/) summary++
+      if (/✓ OK/) sub(/✓ OK/, "\033[32m&\033[0m")
+      else if (/✗ /) sub(/✗ /, "\033[31m×\033[0m ")
+      else if (/~ LIKELY/) sub(/~ LIKELY/, "\033[33m&\033[0m")
+      print; fflush()
+    }
+    END {if(summary < 2) exit 1}'
 }
 
 run_yabs() {
@@ -1087,20 +1125,21 @@ run_test_by_id() {
     steal)       run_test "$id" "$title" "$tmo" "$(declare -f bench_steal); bench_steal" ;;
     ram)         run_test "$id" "$title" "$tmo" "$(declare -f bench_ram); bench_ram" ;;
     net-quality) run_test "$id" "$title" "$tmo" "$(declare -f bench_quality); bench_quality" ;;
+    rkn)         run_test "$id" "$title" "$tmo" "$(declare -f bench_rkn); bench_rkn" ;;
     *) warn "Неизвестный тест: $id" ;;
   esac
 }
 
 select_tests() {
-  # Возвращает список id тестов (учитывая --only / --skip / меню)
   local -a ids=()
   local t id
-  for t in "${TESTS[@]}"; do
-    ids+=("${t%%|*}")
-  done
-
   if [ -n "$ONLY" ] && [ "$ONLY" != "__all__" ]; then
     IFS=',' read -r -a ids <<< "$ONLY"
+  else
+    for t in "${TESTS[@]}"; do
+      id="${t%%|*}"
+      [[ ",$QUICK_TESTS," == *",$id,"* ]] || ids+=("$id")
+    done
   fi
 
   local -a result=()
@@ -1314,8 +1353,9 @@ write_verdict() {
     src=="ipregion" && match($0,/[0-9]+\/[0-9]+ checks passed/){
       split(substr($0,RSTART,RLENGTH),v,"/"); passed=v[1]+0; checks=v[2]+0
     }
-    src~/^geocheck/ && / available .* restricted .* blocked/ {
-      if($2=="available" && $5=="restricted" && $8=="blocked"){geo=$1+0; geoTotal=geo+$4+$7}
+    src~/^geocheck/ && $1~/^[0-9]+$/ && $2=="available" {
+      geo=$1+0; geoTotal=geo
+      for(i=4;i<NF;i+=3) if($(i+1)=="restricted" || $(i+1)=="blocked") geoTotal+=$i
     }
     END {
       if(eps){cpu=high(eps,5000,3500,2000,1000,500); cp=sprintf("sysbench  %.0f событий/с",eps)}
@@ -1427,6 +1467,7 @@ make_summary() {
 }
 
 make_zip() {
+  LAST_ARCHIVE=""
   if (( ! MAKE_ZIP || ! MAKE_PNG )); then
     info "Без архива. Файлы отчёта: $OUT"
     return 0
@@ -1451,6 +1492,7 @@ make_zip() {
   [[ -f "$dir/$name" && ! -L "$dir/$name" && "$archive" -ef "$dir/$name" ]] || return 1
   rm -f -- "$archive" || return 1
   archive="$dir/$name"
+  LAST_ARCHIVE="$archive"
   ok "Архив: $archive"
   info "Скачай с компьютера (замени SERVER на адрес, по которому подключаешься по SSH):"
   printf '  scp %q .\n' "$(id -un)@SERVER:$archive"
@@ -1553,10 +1595,15 @@ menu() {
     print_banner
     echo
     printf '  %bДоступные тесты%b\n' "${C_BOLD}" "${C_RESET}"
+    printf '  %b f)%b Быстрые тесты: 1) sysbench · 10) CPU Steal · 11) RAM · 12) сеть\n' "$C_OK" "$C_RESET"
     echo
     local i=1 t id title tmo mins name desc
     for t in "${TESTS[@]}"; do
       IFS='|' read -r id title tmo <<< "$t"
+      if [[ ",$QUICK_TESTS," == *",$id,"* ]]; then
+        i=$((i+1))
+        continue
+      fi
       mins=$(( (tmo + 59) / 60 ))
       name="${title%% — *}"
       desc="${title#* — }"
@@ -1566,9 +1613,9 @@ menu() {
       i=$((i+1))
     done
     echo
-    printf '  %b a)%b %sЗапустить ВСЕ тесты%s\n' \
+    printf '  %b a)%b %sВсе основные тесты%s\n' \
       "${C_OK}${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
-    printf '  %b f)%b Быстрая проверка: CPU, Steal, RAM и сеть\n' "$C_OK" "$C_RESET"
+    printf '  %b t)%b Telegram-тесты: 1, 2, 3, 6, 7, 10, 13 (РКН)\n' "$C_OK" "$C_RESET"
     local screenshots="Скриншоты и ZIP" state="ВЫКЛ" state_color="$C_ERR"
     (( MAKE_ZIP )) || screenshots="Скриншоты (без ZIP)"
     if (( MAKE_PNG )); then state="ВКЛ"; state_color="$C_OK"; fi
@@ -1581,7 +1628,13 @@ menu() {
       warn "$notice"
       notice=""
     fi
-    printf '  %b▸%b Номера через запятую · a — все · f — быстро · 0 — скрины · u — утилиты · q — выход: ' "${C_INFO}" "${C_RESET}"
+    if [[ -n "${last_report:-}" ]]; then
+      printf '  %s\n' "$last_report"
+      if [[ -n "${LAST_ARCHIVE:-}" ]]; then
+        printf '  scp %q .\n' "$(id -un)@SERVER:$LAST_ARCHIVE"
+      fi
+    fi
+    printf '  %b▸%b Номера через запятую или пункт меню: ' "${C_INFO}" "${C_RESET}"
     local choice
     read -r choice || return 1
     case "$choice" in
@@ -1589,6 +1642,7 @@ menu() {
       0|s|S) MAKE_PNG=$((1 - MAKE_PNG)) ;;
       u|U) utilities_menu ;;
       f|F) ONLY="$QUICK_TESTS" select_tests; return ;;
+      t|T) ONLY="$TELEGRAM_TESTS" select_tests; return ;;
       a|A)
         if confirm_all; then
           select_tests
@@ -1601,8 +1655,8 @@ menu() {
       *)
         # Преобразуем номера в id
         local -a picked=()
-        local IFS=',' item n bad=0
-        read -r -a picked <<< "$choice"
+        local item n bad=0
+        IFS=',' read -r -a picked <<< "$choice"
         local -a mapped=()
         for item in "${picked[@]}"; do
           n="$(echo "$item" | tr -d ' ')"
@@ -1620,7 +1674,7 @@ menu() {
 
 confirm_all() {
   printf '%s\n' "${C_INFO}${C_DIM}Сетевые тесты расходуют трафик. Лимиты указаны на одну попытку; резервные тесты запускаются отдельно.${C_RESET}"
-  confirm "Запустить все тесты?"
+  confirm "Запустить все основные тесты без быстрых?"
 }
 
 # Выбор тестов по флагам или через меню + отсев неизвестных id
@@ -1658,7 +1712,7 @@ main() {
   export DEBIAN_FRONTEND=noninteractive
   setup_privileges
 
-  local interactive=0 report_status
+  local interactive=0 report_status last_report="" LAST_ARCHIVE="" workdir="$OUT"
   if [ -z "$ONLY" ]; then
     interactive=1
     # При curl | bash stdin содержит код. Все интерактивные вопросы читаем из терминала.
@@ -1703,18 +1757,22 @@ main() {
     make_summary
     report_status=0
     if (( STRICT && TESTS_OK < ${#SELECTED[@]} )); then report_status=1; fi
-    make_zip || report_status=$?
-
-    # Отчёт готов и архив собран: с терминалом возвращаемся в меню,
-    # без терминала (CI, пайп) или с непустым --workdir завершаемся.
+    local zip_status=0
+    make_zip || zip_status=$?
+    (( zip_status == 0 )) || report_status=$zip_status
     (( interactive )) || return "$report_status"
-    if (( ! OUT_CREATED )) && ! (shopt -s dotglob nullglob; files=("$OUT"/*); ((${#files[@]} == 0))); then
-      return "$report_status"
+    last_report="Успешно: $TESTS_OK/$TEST_TOTAL · ${LAST_ARCHIVE:-$OUT}"
+    if (( zip_status )); then
+      last_report="ZIP неполный · файлы отчёта: $OUT"
     fi
-    printf '\n  %bEnter - вернуться в меню, Ctrl+C - выход%b\n\n' "${C_DIM}" "${C_RESET}"
-    read -r _ || break
-    if (( OUT_CREATED )); then OUT=""; fi
     choose_tests
+    OUT="$workdir"
+    OUT_CREATED=0
+    # Повторный запуск в занятом --workdir не должен затереть прошлый отчёт.
+    if [[ -n "$OUT" ]] && ! (shopt -s dotglob nullglob; files=("$OUT"/*); ((${#files[@]} == 0))); then
+      OUT="$(mktemp -d -- "$workdir/scriptest-XXXXXX")" || die "Не удалось создать папку в $workdir."
+      OUT_CREATED=1
+    fi
   done
 }
 

@@ -44,6 +44,22 @@ func TestLayoutWrapsAndStripsVersion(t *testing.T) {
 	}
 }
 
+func TestGeoCheckTableDoesNotWrap(t *testing.T) {
+	for _, width := range []int{126, tableColumns} {
+		var b strings.Builder
+		for _, pair := range [][2]string{{"╭", "╮"}, {"│", "│"}, {"├", "┤"}, {"╰", "╯"}} {
+			b.WriteString("\033[90m" + pair[0] + "\033[0m" + strings.Repeat("─", width-2) + pair[1] + "\n")
+		}
+		rows, cols, err := layout(strings.NewReader(b.String()), themes["dark"], "")
+		if err != nil || len(rows) != 4 || cols != width || rows[1][width-1].char != '│' {
+			t.Fatalf("рамка разбита: %d строк, ширина %d, ошибка %v", len(rows), cols, err)
+		}
+		if _, err := newRenderer(themes["dark"], rows, cols, 4, "0.4.1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestLayoutKeepsColorAcrossWrap(t *testing.T) {
 	dark := themes["dark"]
 	rows, _, err := layout(strings.NewReader("\x1b[31m"+strings.Repeat("b", 121)+"\n"), dark, "")

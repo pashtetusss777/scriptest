@@ -9,10 +9,10 @@ import (
 
 // Размеры в CSS-пикселях, умножаются на масштаб отрисовки.
 const (
-	bodyFontSize   = 18.0
-	lineHeight     = 1.5
-	footerFontSize = 16.0
-	flagRadius     = 7.5
+	bodyFontSize   = 22.0
+	lineHeight     = 1.35
+	footerFontSize = 20.0
+	flagRadius     = 9.5
 	footerGap      = 24.0
 	padX           = 24.0
 	titleBar       = 30.0
@@ -24,8 +24,8 @@ const (
 	minWindowWidth = 300.0
 	cornerRadius   = 10.0
 	footerBottom   = 20.0
-	maxWidth       = 6000
-	maxHeight      = 170000
+	maxWidth       = 11000
+	maxHeight      = 180000
 )
 
 type renderer struct {
