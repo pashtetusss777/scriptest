@@ -75,6 +75,29 @@ for output in "$scratch/live-output" "$scratch/text/live.txt"; do
 done
 grep -qF 'тест выполняется' "$scratch/live-output" || die "При живом выводе пропал таймер."
 
+# Сломанный stdbuf (rust-coreutils) не должен подмешивать ошибки ld.so в лог теста.
+(
+  fake="$scratch/fakebin"
+  mkdir -p "$fake" || exit 1
+  cat > "$fake/stdbuf" <<'SH'
+#!/bin/sh
+printf '%s\n' "ERROR: ld.so: object '/usr/lib/libstdbuf.so' from LD_PRELOAD cannot be preloaded (cannot open shared object file): ignored." >&2
+exec "$@"
+SH
+  chmod +x "$fake/stdbuf" || exit 1
+  PATH="$fake:$PATH"
+  STDBUF_OK=""
+  stdbuf_ok && exit 1
+  OUT="$scratch/stdbuf"
+  mkdir -p "$OUT" || exit 1
+  MAKE_PNG=0
+  RESULTS=()
+  run_test stdbuf 'Сломанный stdbuf' 5 'echo STDBUF_OK_LINE'
+  [[ "${RESULTS[0]}" == 'stdbuf|OK|'* ]] || exit 1
+  grep -qxF STDBUF_OK_LINE "$OUT/stdbuf.txt" || exit 1
+  ! grep -qF 'ERROR: ld.so' "$OUT/stdbuf.txt" || exit 1
+) || die "Сломанный stdbuf попал в лог теста."
+
 # Настоящий Ctrl+C в PTY; даже процесс, игнорирующий INT/TERM, не должен пережить тест.
 cat > "$scratch/interrupt.sh" <<'SH'
 source ./scriptest.sh

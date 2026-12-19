@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.22"
+VERSION="0.3.23"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -686,6 +686,21 @@ timeout_run() {
   if timeout_has_k; then timeout -k "$k" "$limit" "$@"; else timeout "$limit" "$@"; fi
 }
 
+# rust-coreutils stdbuf ставит в LD_PRELOAD несуществующий libstdbuf.so: ld.so
+# ругается на каждую команду теста, и ошибки попадают в лог и PNG. Проверяем.
+STDBUF_OK=""
+stdbuf_ok() {
+  if [ -z "$STDBUF_OK" ]; then
+    local err=""
+    STDBUF_OK=0
+    if command -v stdbuf >/dev/null 2>&1; then
+      err="$(stdbuf -oL true 2>&1 >/dev/null)" || err=bad
+      [ -n "$err" ] || STDBUF_OK=1
+    fi
+  fi
+  [ "$STDBUF_OK" = 1 ]
+}
+
 # run_test <id> <title> <timeout> <command>
 run_test() {
   local id="$1" title="$2" tmo="$3" cmd="$4"
@@ -720,7 +735,7 @@ run_test() {
     # Запускаем сам бинарник: фон с функцией-обёрткой сломал бы группу раннера.
     local -a timeout_cmd=(timeout "$tmo")
     if timeout_has_k; then timeout_cmd=(timeout -k 15 --foreground "$tmo"); fi
-    if command -v stdbuf >/dev/null; then timeout_cmd+=(stdbuf -oL -eL); fi
+    if stdbuf_ok; then timeout_cmd+=(stdbuf -oL -eL); fi
     : > raw || exit 125
     TMPDIR="$work" "${timeout_cmd[@]}" bash -o pipefail -c "$cmd" </dev/null > raw 2>&1 &
     runner=$!
