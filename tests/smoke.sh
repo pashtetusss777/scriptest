@@ -6,12 +6,14 @@ source ./scriptest.sh
 (
   for ONLY in '' __all__; do
     select_tests
+    [[ " ${SELECTED[*]} " == *' geocheck '* ]] || exit 1
+    SKIP=geocheck select_tests
     [[ " ${SELECTED[*]} " != *' geocheck '* ]] || exit 1
   done
   ONLY=geocheck
   select_tests
   [[ "${SELECTED[*]}" == geocheck ]]
-) || die "GeoCheck должен запускаться только по выбору."
+) || die "GeoCheck должен входить в полный прогон и поддерживать --only и --skip."
 (
   choose_tests <<< '1,1' >/dev/null
   [[ "${SELECTED[*]}" == sysbench ]]
@@ -28,6 +30,19 @@ printf 'q\n' | timeout 10 script -qec 'cat scriptest.sh | bash' /dev/null > "$sc
   die "Не удалось выйти из меню при запуске через пайп."
 [ "$(grep -c 'Доступные тесты' "$scratch/menu")" = 1 ] && grep -Fq 'Выход.' "$scratch/menu" ||
   die "Меню не приняло ввод или перерисовалось."
+(
+  OUT="$scratch/text"
+  mkdir "$OUT" || exit 1
+  curl() { die "Скачивание рендера при выключенных скриншотах."; }
+  choose_tests <<< $'s\na\ny' > "$scratch/toggle"
+  [[ $MAKE_PNG == 0 && " ${SELECTED[*]} " == *' geocheck '* ]] || exit 1
+  grep -Fq 'Скриншоты и ZIP: [ВЫКЛ]' "$scratch/toggle" || exit 1
+  ensure_freeze && make_zip && [[ -z "$FREEZE_DIR" ]] || exit 1
+  choose_tests <<< '9' >/dev/null
+  [[ $MAKE_PNG == 0 && "${SELECTED[*]}" == geocheck ]] || exit 1
+  choose_tests <<< $'S\n9' >/dev/null
+  [[ $MAKE_PNG == 1 && $MAKE_ZIP == 1 ]]
+) || die "Не работает переключатель скриншотов в меню."
 if setsid --wait bash < scriptest.sh > "$scratch/headless" 2>&1; then die "Меню запустилось без терминала."; fi
 grep -Fq 'Нет терминала.' "$scratch/headless" || die "Не обработано отсутствие терминала."
 OUT="$scratch/отчёт с пробелами"
@@ -36,6 +51,25 @@ OUT_CREATED=1
 SYSINFO_FILE="$OUT/sysinfo.txt"
 printf 'OS       : Linux\n' > "$SYSINFO_FILE"
 REPORT_LOGS=(sysinfo.txt)
+
+# Тест допишет последнюю строку, только если первая уже появилась в терминале.
+cat > "$scratch/live.sh" <<'SH'
+source ./scriptest.sh
+OUT="$SMOKE_DIR/text"
+MAKE_PNG=0
+run_test live 'Живой вывод' 6 '
+  printf "\033[32mLIVE_FIRST\033[0m\n"
+  until grep -q LIVE_FIRST "$SMOKE_DIR/live-output"; do sleep .05; done
+  printf "LIVE_"; sleep .3; printf "LAST"'
+[[ "${RESULTS[0]}" == 'live|OK|'* ]]
+SH
+timeout 10 script -qefc 'bash "$TMPDIR/live.sh"' /dev/null </dev/null > "$scratch/live-output" ||
+  die "Первую строку не видно до завершения теста."
+for output in "$scratch/live-output" "$scratch/text/live.txt"; do
+  [[ $(grep -cF $'\033[32mLIVE_FIRST\033[0m' "$output") == 1 && $(grep -cF LIVE_LAST "$output") == 1 ]] ||
+    die "Живой вывод потерял цвет, повторил строку или обрезал её конец."
+done
+grep -qF 'тест выполняется' "$scratch/live-output" || die "При живом выводе пропал таймер."
 
 # Настоящий Ctrl+C в PTY; даже процесс, игнорирующий INT/TERM, не должен пережить тест.
 cat > "$scratch/interrupt.sh" <<'SH'

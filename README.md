@@ -27,7 +27,7 @@
 bash <(curl -sL https://raw.githubusercontent.com/pashtetusss777/scriptest/main/scriptest.sh)
 ```
 
-Откроется меню: цифры через запятую выбирают тесты, `a` запускает всё, `u` открывает сетевые утилиты. Можно и без меню:
+Откроется меню: цифры через запятую выбирают тесты, `a` запускает всё, `s` включает и выключает скриншоты, `u` открывает сетевые утилиты. Можно и без меню:
 
 ```bash
 curl -sL https://raw.githubusercontent.com/pashtetusss777/scriptest/main/scriptest.sh -o scriptest.sh
@@ -38,7 +38,11 @@ bash scriptest.sh --only sysbench,ipregion
 
 ## Что получается на выходе
 
-Скрипт пишет логи с цветом и превращает их в PNG через [freeze](https://github.com/charmbracelet/freeze). Вот так выглядят отчёты (данные с демо-сервера):
+Строки теста появляются в терминале по мере поступления. Под ними идёт таймер. В конце скрипт показывает статус и время без повторной печати всего вывода.
+
+По умолчанию скрипт делает PNG через [Freeze](https://github.com/charmbracelet/freeze) и собирает их в ZIP. Нажми `s` в меню, если нужны только текстовые логи и `summary.md`. В этом режиме скрипт не скачивает Freeze и resvg. Настройка действует до следующего нажатия `s` или выхода из скрипта.
+
+Вот так выглядят отчёты (данные с демо-сервера):
 
 | Шапка сервера | Блокировки IP |
 |---|---|
@@ -57,10 +61,11 @@ bash scriptest.sh --only sysbench,ipregion
 ```mermaid
 flowchart LR
     A["curl + bash"] --> B["Меню или флаги"]
-    B --> C["Зависимости + freeze"]
+    B --> C["Зависимости"]
     C --> D["Тесты по очереди"]
     D --> E["Очистка вывода"]
-    E --> F["freeze: PNG"]
+    E -->|Скриншоты включены| F["Freeze: PNG"]
+    E -->|Скриншоты выключены| H["Логи и summary.md"]
     F --> G["report.zip"]
 ```
 
@@ -81,7 +86,7 @@ flowchart LR
 | 6 | speed-ru | Скорость к российским провайдерам (bench.tlab.pw) |
 | 7 | speed-world | Скорость к зарубежным провайдерам (bench.sh, резерв speed.tlab.pw) |
 | 8 | yabs | Диск, сеть iperf3, GeekBench ([YABS](https://yabs.sh)) |
-| 9 | geocheck | [GeoCheck](https://geocheck.ing). Только по выбору: номер в меню или `--only geocheck`, в полный прогон не входит |
+| 9 | geocheck | [GeoCheck](https://geocheck.ing) проверяет геолокацию IP. Входит в полный прогон. Пропустить: `--all --skip geocheck` |
 
 ## Утилиты: BBR и IPv6
 
@@ -101,7 +106,7 @@ flowchart LR
 | `-s`, `--skip <ids>` | Пропустить тесты, например `--skip yabs,speed-world` |
 | `-l`, `--list` | Показать список тестов |
 | `-t`, `--theme dark\\|light` | Тема скриншотов, по умолчанию dark |
-| `--no-png` | Без скриншотов |
+| `--no-png` | Только текстовые логи и `summary.md`, без PNG и ZIP |
 | `--no-zip` | Без zip-архива |
 | `--workdir <dir>` | Новая или пустая папка для отчёта |
 | `-h`, `--help` | Справка |

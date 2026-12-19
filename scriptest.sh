@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.17"
+VERSION="0.3.18"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -29,24 +29,12 @@ clear_screen() {
 }
 
 # ----------------------------------------------------------------------------
-# Анимация: тесты пишут в лог, поэтому в терминале держим живую строку
+# Один процесс выводит и строки теста, и таймер, чтобы они не затирали друг друга.
 # ----------------------------------------------------------------------------
-SPINNER_PID=""
-
-spinner_stop() {
-  if [ -n "${SPINNER_PID}" ]; then
-    kill "$SPINNER_PID" 2>/dev/null
-    wait "$SPINNER_PID" 2>/dev/null
-    SPINNER_PID=""
-    if [ -t 1 ]; then printf '\r\033[2K'; fi
-  fi
-  return 0
-}
-
-# spinner_start <подпись>
-spinner_start() {
-  local label="$1" frames n cols
-  [ -t 1 ] || return 0
+show_live() {
+  local pid="$1" label="$2" frames n cols i=0 start=$SECONDS elapsed dots
+  local line pending="" batch done=0 tty=0
+  [ -t 1 ] && tty=1
   case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
     *UTF-8*|*utf-8*|*UTF8*|*utf8*) frames="⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" ;;
     *)                             frames="|/-\\" ;;
@@ -57,25 +45,38 @@ spinner_start() {
   case "$cols" in ''|*[!0-9]*) cols=80 ;; esac
   # Оставляем место под спиннер, таймер и «тест выполняется…», чтобы строка
   # не переносилась: иначе \r не сотрёт её хвост.
-  if [ "$cols" -gt 40 ]; then label="${label:0:$((cols - 34))}"; fi
-  (
-    trap 'exit 0' INT TERM
-    local i=0 start=$SECONDS elapsed dots
-    while :; do
+  if (( cols > 40 )); then label="${label:0:$((cols - 34))}"; else label=""; fi
+  while :; do
+    # Читаем с текущей позиции в обычном файле. После выхода теста дочитываем
+    # хвост, даже если его потомок всё ещё держит stdout открытым.
+    kill -0 "$pid" 2>/dev/null || done=1
+    batch=""
+    while IFS= read -r line; do
+      batch+="$pending$line"$'\n'
+      pending=""
+    done
+    pending+="$line"
+    if (( done )); then batch+="$pending"; fi
+    if (( tty )); then printf '\r\033[2K'; fi
+    if [[ -n "$batch" ]]; then
+      printf '%s' "$batch" | sanitize_stream
+      if (( tty )); then printf '%s' "$C_RESET"; fi
+    fi
+    (( done )) && return 0
+    if (( tty )); then
       elapsed=$((SECONDS - start))
       case $((i % 4)) in
         0) dots="   " ;; 1) dots=".  " ;; 2) dots=".. " ;; 3) dots="..." ;;
       esac
-      printf '\r\033[2K  %b%s%b %b%s%b  %b%02d:%02d%b  %bтест выполняется%s%b' \
+      printf '  %b%s%b %b%s%b  %b%02d:%02d%b  %bтест выполняется%s%b' \
         "${C_WHITE}${C_BOLD}" "${frames:i%n:1}" "${C_RESET}" \
         "${C_BOLD}" "$label" "${C_RESET}" \
         "${C_DIM}" "$((elapsed / 60))" "$((elapsed % 60))" "${C_RESET}" \
         "${C_DIM}" "$dots" "${C_RESET}"
       i=$((i + 1))
-      sleep 0.15
-    done
-  ) &
-  SPINNER_PID=$!
+    fi
+    sleep 0.15
+  done
 }
 
 # ----------------------------------------------------------------------------
@@ -108,7 +109,7 @@ TESTS=(
   "speed-ru|bench.tlab.pw — скорость к РФ-провайдерам|1500"
   "speed-world|bench.sh — скорость к зарубежным провайдерам|1500"
   "yabs|YABS — диск, сеть iperf3, GeekBench|1800"
-  "geocheck|GeoCheck — геолокация IP (только по выбору)|300"
+  "geocheck|GeoCheck — геолокация IP|300"
 )
 
 # test_field <id> title|tmo — достать поле теста из TESTS
@@ -712,8 +713,7 @@ run_test() {
   if [ "${TEST_TOTAL:-0}" -gt 0 ]; then
     label="[$TEST_NO/$TEST_TOTAL] ${title%% — *}"
   fi
-  spinner_start "$label"
-  # wait прерывается сразу; отдельная группа позволяет остановить и потомков теста.
+  # Отдельная группа позволяет остановить и потомков теста.
   # Тест пишет во временный файл, а не в FIFO: если потомок оставит фоновый
   # процесс с открытым stdout, ожидание конца записи не зависнет навсегда.
   (
@@ -721,22 +721,25 @@ run_test() {
     trap 'rm -rf -- "$work"' EXIT
     cd -- "$work" || exit 125
     local runner=''
-    trap '[[ -z "$runner" ]] || kill -KILL -- "-$runner" 2>/dev/null; wait 2>/dev/null; exit 130' INT TERM
+    trap '[[ -z "$runner" ]] || kill -KILL -- "-$runner" 2>/dev/null; wait 2>/dev/null; if [ -t 1 ]; then printf "\r\033[2K\033[0m"; fi; exit 130' INT TERM
     set -m
     # timeout у GNU уводит ребёнка в свою группу (setpgid): --foreground держит
     # его в группе раннера, иначе kill по группе после Ctrl+C его не достанет.
     # Запускаем сам бинарник: фон с функцией-обёрткой сломал бы группу раннера.
     local -a timeout_cmd=(timeout "$tmo")
     if timeout_has_k; then timeout_cmd=(timeout -k 15 --foreground "$tmo"); fi
+    if command -v stdbuf >/dev/null; then timeout_cmd+=(stdbuf -oL -eL); fi
+    : > raw || exit 125
     TMPDIR="$work" "${timeout_cmd[@]}" bash -o pipefail -c "$cmd" </dev/null > raw 2>&1 &
     runner=$!
+    set +m
+    show_live "$runner" "$label" < raw
     wait "$runner"; rc=$?
     runner=''
     sanitize_stream < raw >> "$log" || exit 125
     exit "$rc"
   )
   rc=$?
-  spinner_stop
   if (( rc == 130 )); then exit 130; fi
   if (( rc == 125 )); then die "Не удалось запустить тест или сохранить вывод в $log"; fi
   local elapsed=$((SECONDS - start))
@@ -768,7 +771,6 @@ run_test() {
     die "Не удалось дописать $log"
   [[ " ${REPORT_LOGS[*]} " == *" $id.txt "* ]] || REPORT_LOGS+=("$id.txt")
   RESULTS+=("$id|$status|$duration")
-  cat "$log"
   render_pngs "$id.txt"
 }
 
@@ -829,7 +831,6 @@ select_tests() {
   local -a ids=()
   local t id
   for t in "${TESTS[@]}"; do
-    [[ "${t%%|*}" == geocheck ]] && continue
     ids+=("${t%%|*}")
   done
 
@@ -1160,15 +1161,20 @@ menu() {
     echo
     printf '  %b a)%b %sЗапустить ВСЕ тесты%s\n' \
       "${C_OK}${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
+    local screenshots="Скриншоты и ZIP" state="ВЫКЛ"
+    (( MAKE_ZIP )) || screenshots="Скриншоты (без ZIP)"
+    (( MAKE_PNG )) && state="ВКЛ"
+    printf '  %b s)%b %s: [%s]\n' "$C_BOLD" "$C_RESET" "$screenshots" "$state"
     printf '  %b u)%b Утилиты (BBR, IPv6)\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b q)%b Выход\n' "${C_BOLD}" "${C_RESET}"
     echo
     printf '  %b─────────────────────────────────────────────────%b\n' "${C_DIM}" "${C_RESET}"
-    printf '  %b▸%b Номера через запятую · a — все · u — утилиты · q — выход: ' "${C_INFO}" "${C_RESET}"
+    printf '  %b▸%b Номера через запятую · a — все · s — скрины · u — утилиты · q — выход: ' "${C_INFO}" "${C_RESET}"
     local choice
     read -r choice || return 1
     case "$choice" in
       q|Q) clear_screen; info "Выход."; exit 0 ;;
+      s|S) MAKE_PNG=$((1 - MAKE_PNG)) ;;
       u|U) utilities_menu ;;
       a|A)
         if confirm_all; then
@@ -1258,7 +1264,7 @@ main() {
   detect_pkg
   install_deps
   umask 077
-  trap 'spinner_stop; cleanup_freeze' EXIT
+  trap cleanup_freeze EXIT
 
   while true; do
     RESULTS=()
