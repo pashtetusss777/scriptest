@@ -37,7 +37,7 @@ printf 'q\n' | timeout 10 script -qec 'cat scriptest.sh | bash' /dev/null > "$sc
   choose_tests <<< $'0\na\ny' > "$scratch/toggle"
   [[ $MAKE_PNG == 0 && " ${SELECTED[*]} " == *' geocheck '* ]] || exit 1
   grep -q '0).*Скриншоты и ZIP: \[ВЫКЛ\]' "$scratch/toggle" || exit 1
-  ensure_freeze && make_zip && [[ -z "$FREEZE_DIR" ]] || exit 1
+  ensure_renderer && make_zip && [[ -z "$RENDER_DIR" ]] || exit 1
   choose_tests <<< '9' >/dev/null
   [[ $MAKE_PNG == 0 && "${SELECTED[*]}" == geocheck ]] || exit 1
   choose_tests <<< $'0\n9' >/dev/null
@@ -159,70 +159,67 @@ printf '%s\n' 'if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then' |
 if compgen -G "$OUT/.bench-*" >/dev/null; then die "Временные файлы теста не удалены."; fi
 [ ! -e "$scratch/bench-probe" ] || die "Тест оставил временный файл вне своей папки."
 
-long="$(printf '%119s' '')"$'\033[32mЯZ\033[0m'
-[[ "$(wrap_ansi <<< "$long")" == "${long%Z*}"$'\nZ\033[0m' ]] || die "Перенос испортил UTF-8 или ANSI."
-ensure_freeze && [[ -x "$FREEZE_BIN" ]] || die "Не удалось запустить настоящий Freeze."
-if [[ -n "${GITHUB_ACTIONS:-}" && ! -x "$RESVG_BIN" ]]; then die "CI не проверил resvg."; fi
+ensure_renderer && [[ -x "$RENDER_BIN" ]] || die "Не удалось подготовить рендерер."
+if [[ -n "${GITHUB_ACTIONS:-}" && -z "${SCRIPTEST_RENDER:-}" && -z "$RENDER_DIR" ]]; then
+  die "CI не скачал рендерер."
+fi
+printf 'same\n' > "$scratch/same.txt"
+render_image "$scratch/same.txt" "$scratch/same.png" || die "Рендерер не нарисовал контрольный PNG."
 (
-  cp "$FREEZE_DIR/AAA.png" "$scratch/same.png" || exit 1
   render_image() { cp "$scratch/same.png" "$2"; }
   ! check_renderer
 ) || die "Одинаковые PNG без текста прошли проверку."
-export REAL_FREEZE="$FREEZE_BIN"
-export FREEZE_COUNT="$scratch/freeze-count"
-FREEZE_BIN="$scratch/freeze"
-cat > "$FREEZE_BIN" <<'SH'
+export REAL_RENDER="$RENDER_BIN"
+export RENDER_COUNT="$scratch/render-count"
+RENDER_BIN="$scratch/render"
+cat > "$RENDER_BIN" <<'SH'
 #!/bin/bash
 n=0
-if [ -f "$FREEZE_COUNT" ]; then read -r n < "$FREEZE_COUNT"; fi
-n=$(( ${n:-0} + 1 )); echo "$n" > "$FREEZE_COUNT"
-if [ -n "${FREEZE_FAIL_FIRST:-}" ] && [ "$n" -le "$FREEZE_FAIL_FIRST" ]; then exit 1; fi
-[[ -n "${FREEZE_FAIL_FILE:-}" && "$3" == *"$FREEZE_FAIL_FILE"* ]] && exit 1
-exec "$REAL_FREEZE" "$@"
+if [ -f "$RENDER_COUNT" ]; then read -r n < "$RENDER_COUNT"; fi
+n=$(( ${n:-0} + 1 )); echo "$n" > "$RENDER_COUNT"
+if [ -n "${RENDER_FAIL_FIRST:-}" ] && [ "$n" -le "$RENDER_FAIL_FIRST" ]; then exit 1; fi
+if [ -n "${RENDER_FAIL_FILE:-}" ] && [[ "$*" == *"$RENDER_FAIL_FILE"* ]]; then exit 1; fi
+exec "$REAL_RENDER" "$@"
 SH
-chmod +x "$FREEZE_BIN"
+chmod +x "$RENDER_BIN"
 export RENDER_TIMEOUT=10
 detect_pkg
 setup_privileges
-# Ретрай: первая попытка freeze падает, вторая должна спасти скриншот.
-export FREEZE_FAIL_FIRST=1
+# Ретрай: первая попытка рендера падает, вторая должна спасти скриншот.
+export RENDER_FAIL_FIRST=1
 render_pngs sysinfo.txt
-[ -s "$OUT/sysinfo.png" ] || die "Ретрай не спас первую попытку freeze."
+[ -s "$OUT/sysinfo.png" ] || die "Ретрай не спас первую попытку рендера."
 grep -qxF "scriptest v$VERSION" "$SYSINFO_FILE" || die "Рендер изменил исходный лог."
-if [[ -n "$RESVG_BIN" ]]; then
-  grep -qF "</tspan> scriptest v$VERSION</text></svg>" "$FREEZE_DIR/sysinfo.png.svg" &&
-    [[ $(grep -oF "scriptest v$VERSION" "$FREEZE_DIR/sysinfo.png.svg" | wc -l) == 1 ]] ||
-    die "Подпись версии отсутствует или дублируется."
-fi
-(
-  RESVG_BIN=""
-  screenshot_text "$SYSINFO_FILE" > "$scratch/legacy.txt" || exit 1
-  [[ $(head -1 "$scratch/legacy.txt") == 'OS       : Linux' &&
-     $(tail -1 "$scratch/legacy.txt") == *"scriptest v$VERSION"* ]]
-) || die "Подпись резервного рендера не внизу."
+cp "$OUT/sysinfo.png" "$scratch/sysinfo.png" || exit 1
+VERSION=0.0.0-other render_pngs sysinfo.txt
+[ -s "$OUT/sysinfo.png" ] && ! cmp -s "$scratch/sysinfo.png" "$OUT/sysinfo.png" ||
+  die "Подпись версии не попала в PNG."
+unset RENDER_FAIL_FIRST
+THEME=light render_pngs sysinfo.txt
+[ -s "$OUT/sysinfo.png" ] && ! cmp -s "$scratch/sysinfo.png" "$OUT/sysinfo.png" ||
+  die "Светлая тема не меняет PNG."
+THEME=dark
 printf 'OS       : Other\n' > "$OUT/font-probe.txt"
 render_pngs font-probe.txt
-[ -s "$OUT/font-probe.png" ] && ! cmp -s "$OUT/sysinfo.png" "$OUT/font-probe.png" ||
-  die "Freeze не нарисовал текст: PNG с разным текстом совпадают."
-mv -- "$OUT/sysinfo.png" "$scratch/sysinfo.png" || exit 1
+[ -s "$OUT/font-probe.png" ] && ! cmp -s "$scratch/sysinfo.png" "$OUT/font-probe.png" ||
+  die "Рендерер не нарисовал текст: PNG с разным текстом совпадают."
 rm -f -- "$OUT/font-probe.txt" "$OUT/font-probe.png"
 # Стабильная неудача: битый PNG не должен попасть в отчёт, исходник - остаться.
-export FREEZE_FAIL_FILE=sysinfo.png FREEZE_NO_REDOWNLOAD=1
+export RENDER_FAIL_FILE=sysinfo.png
 render_pngs sysinfo.txt
 [ ! -e "$OUT/sysinfo.png" ] || die "Битый PNG попал в отчёт."
-[ -s "$OUT/sysinfo.txt" ] || die "После неудачи freeze потерян исходник."
-unset FREEZE_FAIL_FIRST FREEZE_FAIL_FILE FREEZE_NO_REDOWNLOAD
+[ -s "$OUT/sysinfo.txt" ] || die "После неудачи рендера потерян исходник."
+unset RENDER_FAIL_FILE
 REPORT_IMAGES=()
-# SIGKILL от OOM: не пробуем заново и не добавляем в ZIP недописанный PNG.
+# SIGKILL: не пробуем заново и не добавляем в ZIP недописанный PNG.
 (
   render_image() {
-    printf 'attempt\n' >> "$scratch/oom-attempts"
+    printf 'attempt\n' >> "$scratch/kill-attempts"
     printf 'partial PNG' > "$2"
     return 137
   }
-  ensure_freeze() { die "Freeze перекачивается после SIGKILL."; }
   render_pngs sysinfo.txt
-  [[ "$(cat "$scratch/oom-attempts")" == attempt && ! -e "$OUT/sysinfo.png" &&
+  [[ "$(cat "$scratch/kill-attempts")" == attempt && ! -e "$OUT/sysinfo.png" &&
      -s "$OUT/sysinfo.txt" && ${#REPORT_IMAGES[@]} -eq 0 ]]
 ) || die "Рендер повторился после SIGKILL или испортил отчёт."
 render_pngs speed-test.txt speed-test-fallback.txt deadline.txt
@@ -255,14 +252,14 @@ ln -s report-4.zip "$scratch/report-5.zip" || exit 1
 make_zip && [ -f "$scratch/report-6.zip" ] && [ ! -e "$OUT" ] &&
   [ ! -e "$scratch/report-4.zip/.images.zip" ] ||
   die "После полного ZIP осталась рабочая папка."
-freeze_dir="$FREEZE_DIR"
-cleanup_freeze
-[[ -z "$freeze_dir" || ! -e "$freeze_dir" ]] || die "Временная папка Freeze осталась."
+render_dir="$RENDER_DIR"
+cleanup_renderer
+[[ -z "$render_dir" || ! -e "$render_dir" ]] || die "Временная папка рендерера осталась."
 
 (
   install_deps() { :; }
   setup_workdir() { :; }
-  ensure_freeze() { :; }
+  ensure_renderer() { :; }
   render_pngs() { :; }
   run_test_by_id() { :; }
   make_summary() { :; }

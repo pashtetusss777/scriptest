@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.21"
+VERSION="0.3.22"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -92,9 +92,8 @@ ONLY=""                # список id через запятую
 SKIP=""                # список id через запятую
 OUT=""                 # рабочая папка (задаётся позже)
 OUT_CREATED=0
-FREEZE_BIN=""
-FREEZE_DIR=""
-RESVG_BIN=""
+RENDER_BIN=""
+RENDER_DIR=""
 declare -a REPORT_LOGS=() REPORT_IMAGES=()
 
 # ----------------------------------------------------------------------------
@@ -430,64 +429,57 @@ install_deps() {
 }
 
 # ----------------------------------------------------------------------------
-# Временные файлы Freeze и resvg
+# Рендерер PNG: один бинарник со встроенным JetBrains Mono
 # ----------------------------------------------------------------------------
-cleanup_freeze() {
-  [ -z "$FREEZE_DIR" ] || rm -rf -- "$FREEZE_DIR"
-  FREEZE_DIR=""
-  FREEZE_BIN=""
-  RESVG_BIN=""
+cleanup_renderer() {
+  [ -z "$RENDER_DIR" ] || rm -rf -- "$RENDER_DIR"
+  RENDER_DIR=""
+  RENDER_BIN=""
 }
 
-fetch_renderer() {
-  local url="$1" member="$2" hash="$3" archive="$FREEZE_DIR/tool.tar.gz"
-  curl -fsSL --retry 1 --max-time 120 "$url" -o "$archive" || return 1
-  local digest
-  digest="$(sha256sum < "$archive")" || return 1
-  [[ "${digest%% *}" == "$hash" ]] || { warn "Не совпала контрольная сумма ${url##*/}."; return 1; }
-  tar -xzf "$archive" -C "$FREEZE_DIR" "$member"
-}
-
-ensure_freeze() {
+ensure_renderer() {
   (( MAKE_PNG )) || return 0
-  local os arch native version=0.2.2 hash fallback resvg_hash="" package
-  os="$(uname -s)"; arch="$(uname -m)"; native="$arch"
-  case "$os/$arch" in
-    Linux/x86_64)
-      resvg_hash=e2a3e1fd663fe4d1bb9569b8080dd86115194a47cdf3462c98bdcb2f1c453bb8
-      hash=012fdbdd16c0c19570f9052aac34d16d93d7d0d3b565b05374cc59492f53539b
-      fallback=1146f8b0881ded798f7291f21910867adc9f7e8ae7b14243d74c5c05d0b8427f ;;
-    Linux/aarch64|Linux/arm64)
-      arch=arm64; native=aarch64
-      resvg_hash=1446361095f6adec060b7fdab67aa41c3fc223d370fb99e3974d117c5dbe24cd
-      hash=ba1164c2e6d573af32df13ddc5868f7cdfc8b9992f26f53695787ca5f4274023
-      fallback=ee0858453cfb51accdb7fd2fd0ef4c30350b4b566d662cc10506b455517031d7 ;;
-    Linux/armv[78]*) arch=arm; fallback=7062295f3c4f9aeb158674769ed2524a0c6a87ff5dec052d63cc0178df0cccb1 ;;
-    Darwin/arm64) fallback=713935930872c6004f7b9690fbaa102bdc63e9743aed65a88aba928f494c76bd ;;
-    Darwin/x86_64) fallback=d733eac1b1a1f2eeff760b2dc0c3bc80d4f98bef1ed2521549e50fde64a018a4 ;;
-    *) warn "Нет сборки Freeze для $os/$arch."; return 1 ;;
-  esac
-  FREEZE_DIR="$(mktemp -d)" || return 1
-  info "Готовлю скриншоты ($os/$arch)..."
-  # Встроенный PNG-конвертер Freeze 0.2.2 падает на Linux (charmbracelet/freeze#203).
-  # На musl и старой glibc бинарник resvg не запускается, там используем Freeze 0.1.6.
-  if [[ -n "$resvg_hash" ]] &&
-     fetch_renderer "https://github.com/linebender/resvg/releases/download/v0.51.0/resvg-linux-$native.tar.gz" resvg "$resvg_hash" &&
-     "$FREEZE_DIR/resvg" --version >/dev/null 2>&1; then
-    RESVG_BIN="$FREEZE_DIR/resvg"
-  else
-    version=0.1.6
-    hash="$fallback"
-  fi
-  package="freeze_${version}_${os}_${arch}"
-  fetch_renderer "https://github.com/charmbracelet/freeze/releases/download/v$version/$package.tar.gz" "$package/freeze" "$hash" || return 1
-  FREEZE_BIN="$FREEZE_DIR/$package/freeze"
-  if ! check_renderer; then
-    cleanup_freeze
-    warn "Не удалось отрисовать контрольный текст. Оставлю текстовые логи."
+  # Для разработки и CI можно указать уже собранный бинарник.
+  if [ -n "${SCRIPTEST_RENDER:-}" ] && [ -x "$SCRIPTEST_RENDER" ]; then
+    RENDER_BIN="$SCRIPTEST_RENDER"
+    if check_renderer; then ok "Рендерер: $RENDER_BIN"; return 0; fi
+    RENDER_BIN=""
+    warn "Локальный рендерер не прошёл проверку."
     return 1
   fi
-  ok "Freeze $version, JetBrains Mono"
+  local os arch asset hash url digest
+  os="$(uname -s)"; arch="$(uname -m)"
+  case "$os/$arch" in
+    Linux/x86_64)
+      asset=scriptest-render-linux-amd64
+      hash=ec49d010105a5f09432dc365b0af01d55c4b3aef15117e3f4415e52395a9241f ;;
+    Linux/aarch64|Linux/arm64)
+      asset=scriptest-render-linux-arm64
+      hash=354ce7444eeed54180e15b209f47733abc05f76336709df154faa84497c91e9e ;;
+    *) warn "Нет рендерера для $os/$arch. Оставлю текстовые логи."; return 1 ;;
+  esac
+  RENDER_DIR="$(mktemp -d)" || return 1
+  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v1/$asset"
+  info "Готовлю рендерер ($os/$arch)..."
+  if ! curl -fsSL --retry 1 --max-time 120 "$url" -o "$RENDER_DIR/render"; then
+    cleanup_renderer
+    warn "Не удалось скачать рендерер. Оставлю текстовые логи."
+    return 1
+  fi
+  digest="$(sha256sum < "$RENDER_DIR/render")" || { cleanup_renderer; return 1; }
+  if [[ "${digest%% *}" != "$hash" ]]; then
+    cleanup_renderer
+    warn "Не совпала контрольная сумма рендерера."
+    return 1
+  fi
+  chmod +x "$RENDER_DIR/render" || { cleanup_renderer; return 1; }
+  RENDER_BIN="$RENDER_DIR/render"
+  if ! check_renderer; then
+    cleanup_renderer
+    warn "Рендерер не прошёл проверку. Оставлю текстовые логи."
+    return 1
+  fi
+  ok "Рендерер готов (JetBrains Mono внутри)"
 }
 
 # ----------------------------------------------------------------------------
@@ -556,7 +548,7 @@ setup_workdir() {
 declare -a RESULTS=()
 TESTS_ELAPSED=0
 
-# Оставляем в потоке ANSI-цвета (включая truecolor и фоны — freeze 0.2.2 их
+# Оставляем в потоке ANSI-цвета (включая truecolor и фоны — рендерер их
 # понимает) и стили. Выбрасываем курсорные CSI, OSC и прочие C0: они ломают
 # конвертацию в PNG и не несут информации для отчёта.
 sanitize_stream() {
@@ -589,8 +581,8 @@ sanitize_stream() {
       else if (nb > 0) nb--
     }
   }
-  # freeze рисует только truecolor-фоны: стандартные 40-47 и 100-107
-  # он выбрасывает. Переводим их в 48;2 в обычную палитру терминалов.
+  # Стандартные фоны 40-47 и 100-107 переводим в 48;2: так их понимают и
+  # терминал, и текстовый лог, и рендерер.
   function sgr_params(params,   n, pa, i, v, res) {
     if (params == "") params = "0"
     if (params !~ /^[0-9;]+$/ || length(params) > 60) return esc "[0m"
@@ -863,101 +855,39 @@ valid_png() {
 }
 
 check_renderer() {
-  # Без шрифта конвертер может вернуть успех и две одинаковые рамки без текста.
-  local probe
+  # Шрифт встроен в рендерер: рамка с разным текстом не должна совпадать.
+  local dir probe a b
+  dir="$(mktemp -d)" || return 1
   for probe in AAA WWW; do
-    printf '%s\n' "$probe" > "$FREEZE_DIR/probe.txt" || return 1
-    render_image "$FREEZE_DIR/probe.txt" "$FREEZE_DIR/$probe.png" 400 >/dev/null || return 1
-    valid_png "$FREEZE_DIR/$probe.png" || return 1
+    if ! printf '%s\n' "$probe" > "$dir/probe.txt" ||
+       ! render_image "$dir/probe.txt" "$dir/$probe.png" >/dev/null 2>&1 ||
+       ! valid_png "$dir/$probe.png"; then
+      rm -rf -- "$dir"
+      return 1
+    fi
   done
-  local a b
-  a="$(sha256sum < "$FREEZE_DIR/AAA.png")" && b="$(sha256sum < "$FREEZE_DIR/WWW.png")" && [[ "$a" != "$b" ]]
+  a="$(sha256sum < "$dir/AAA.png")" && b="$(sha256sum < "$dir/WWW.png")"
+  rm -rf -- "$dir"
+  [[ -n "$a" && -n "$b" && "$a" != "$b" ]]
 }
 
-# У Freeze 0.1.6 нет --wrap. При переносе не разрываем коды цвета и символы UTF-8.
-wrap_ansi() {
-  LC_ALL=C awk '
-    {
-      gsub(/\t/, "    ")
-      if (length <= 120) { print; next }
-      start = 1; col = 0
-      for (i = 1; i <= length; i++) {
-        c = substr($0, i, 1)
-        if (c == "\033" && match(substr($0, i), /^\033\[[0-9;]*m/)) { i += RLENGTH - 1; continue }
-        if (c ~ /[\200-\277]/) continue
-        if (col == 120) { print substr($0, start, i - start); start = i; col = 0 }
-        col++
-      }
-      print substr($0, start)
-    }'
-}
-
-# В sysinfo версия уже есть сверху. Переносим её вниз только на скриншоте.
-screenshot_text() {
-  sed '1{/^scriptest v[0-9]/d;}' "$1" || return 1
-  # Freeze 0.1.6 пишет PNG напрямую, поэтому подпись рисуем внутри окна.
-  if [[ -z "$RESVG_BIN" ]]; then
-    local accent='147;169;255' ink='153;166;186'
-    if [[ "$THEME" == light ]]; then accent='73;86;177'; ink='79;92;114'; fi
-    printf '\n\033[0;38;2;%sm>_\033[38;2;%sm scriptest v%s\033[0m\n' "$accent" "$ink" "$VERSION"
-  fi
-}
-
-render_image() (
-  local input="$1" output="$2" width="${3:-}" available budget current zoom=2
-  local background='#0d1016' accent='#93a9ff' ink='#99a6ba'
-  local -a style=(--config full --border.color '#383c46')
-  if [ "$THEME" = light ]; then
-    background='#f2f4f8'; accent='#4956b1'; ink='#4f5c72'
-    style=(--config base --theme monokailight --border.color '#d4d4d4' --border.width 1
-      --border.radius 8 --font.size 14 --padding 20,28)
-  elif [[ -z "$RESVG_BIN" ]]; then
-    # Старый конвертер оставляет поля прозрачными, а тень скрывает фон.
-    style=(--config base --window --margin 0 --padding 20,22)
-  fi
+render_image() {
+  local input="$1" output="$2" available
+  [ -x "$RENDER_BIN" ] || return 1
   if [ "$(uname -s)" = Linux ]; then
     available="$(awk '$1 == "MemAvailable:" { print $2; exit }' /proc/meminfo 2>/dev/null)"
-    if [[ ! "$available" =~ ^[0-9]+$ ]] || (( available < 131072 )); then
+    if [[ ! "$available" =~ ^[0-9]+$ ]] || (( available < 65536 )); then
       printf '%s\n' 'Мало доступной памяти для рендера или её не удалось определить.' >&2
       return 75
     fi
-    # Ограничиваем приватную записываемую память Freeze, оставляя запас системе.
-    budget=$((available / 2))
-    current="$(ulimit -Sd)"
-    if [[ "$current" =~ ^[0-9]+$ ]] && (( current < budget )); then budget="$current"; fi
-    ulimit -d "$budget" || return 75
-    if (( budget < 2097152 )); then width="${width:-1280}"; fi
   fi
-  if [[ -n "$width" ]]; then style+=(--width "$width"); zoom=1; fi
-  style+=(--language ansi --font.family 'JetBrains Mono')
-  export GOMAXPROCS=1
-  set -o pipefail
-  if [[ -z "$RESVG_BIN" ]]; then
-    # Системный rsvg-convert не видит встроенный шрифт Freeze.
-    screenshot_text "$input" | wrap_ansi |
-      timeout_run 5 "${RENDER_TIMEOUT:-60}" env PATH=/dev/null "$FREEZE_BIN" - --output "$output" "${style[@]}"
-    return $?
-  fi
-  local svg="$FREEZE_DIR/${output##*/}.svg" font="$FREEZE_DIR/mono.ttf"
-  screenshot_text "$input" |
-    timeout_run 5 "${RENDER_TIMEOUT:-60}" "$FREEZE_BIN" - --output "$svg" --margin 34,40,52,40 --wrap 120 "${style[@]}" >/dev/null || return $?
-  # resvg не читает @font-face. Берём JetBrains Mono прямо из SVG от Freeze.
-  if [[ ! -s "$font" ]]; then
-    LC_ALL=C sed -n 's/.*;base64,\([^)]*\)).*/\1/p' "$svg" | base64 -d > "$font" || return 1
-    [[ -s "$font" ]] || return 1
-  fi
-  # Координаты от нижнего края: подпись остаётся под окном при любой высоте лога.
-  local footer
-  printf -v footer '<text x="40" y="100%%" transform="translate(0,-22)" font-family="JetBrains Mono" font-size="12" fill="%s"><tspan fill="%s">>_</tspan> scriptest v%s</text>' \
-    "$ink" "$accent" "$VERSION"
-  sed -i "\$s|</svg>\$|$footer</svg>|" "$svg" || return 1
-  timeout_run 5 "${RENDER_TIMEOUT:-60}" "$RESVG_BIN" --quiet --background "$background" \
-    --skip-system-fonts --use-font-file "$font" --zoom "$zoom" "$svg" "$output"
-)
+  timeout_run 5 "${RENDER_TIMEOUT:-60}" "$RENDER_BIN" \
+    --theme "$THEME" --version "$VERSION" --output "$output" < "$input"
+}
 
 render_pngs() {
   [ "$MAKE_PNG" -eq 1 ] || return 0
-  [ -n "$FREEZE_BIN" ] && [ -x "$FREEZE_BIN" ] || { warn "freeze недоступен — пропускаю PNG."; return 0; }
+  [ -n "$RENDER_BIN" ] && [ -x "$RENDER_BIN" ] || { warn "Рендерер недоступен — пропускаю PNG."; return 0; }
 
   local name f image message attempt rc ok_png
   for name in "$@"; do
@@ -966,7 +896,7 @@ render_pngs() {
     image="${f%.txt}.png"
     info "Готовлю PNG: ${image##*/}"
     ok_png=0
-    for attempt in 1 2 3 4 5 6; do
+    for attempt in 1 2 3; do
       rc=0
       message="$(render_image "$f" "$image" 2>&1)" || rc=$?
       if (( rc == 0 )) && valid_png "$image"; then
@@ -974,23 +904,11 @@ render_pngs() {
         break
       fi
       rm -f -- "$image"
-      if (( rc == 137 )); then
-        message="Freeze остановлен (SIGKILL); повтор мог бы снова исчерпать память"
-        break
-      fi
       case "$message" in
-        *"out of memory"*|*"cannot allocate memory"*|*"Cannot allocate memory"*|*"memory allocation of "*|*"memory.grow"*) break ;;
+        *"out of memory"*|*"cannot allocate memory"*|*"Cannot allocate memory"*) break ;;
       esac
-      if (( rc == 75 || rc == 124 || rc == 130 || rc == 143 )); then break; fi
-      if (( attempt == 3 )); then
-        [ -n "$FREEZE_DIR" ] && [ -z "${FREEZE_NO_REDOWNLOAD:-}" ] || break
-        warn "freeze стабильно падает - перекачиваю бинарник."
-        cleanup_freeze
-        ensure_freeze || break
-        [ "$MAKE_PNG" -eq 1 ] && [ -x "$FREEZE_BIN" ] || break
-      elif (( attempt < 6 )); then
-        sleep 1
-      fi
+      if (( rc == 137 || rc == 75 || rc == 124 || rc == 130 || rc == 143 )); then break; fi
+      if (( attempt < 3 )); then sleep 1; fi
     done
     if (( ! ok_png )); then
       warn "PNG для ${f##*/} не создан, исходник оставлен${message:+: ${message%%$'\n'*}}."
@@ -1291,14 +1209,14 @@ main() {
   detect_pkg
   install_deps
   umask 077
-  trap cleanup_freeze EXIT
+  trap cleanup_renderer EXIT
 
   while true; do
     RESULTS=()
     TESTS_ELAPSED=0
     REPORT_IMAGES=()
     setup_workdir
-    ensure_freeze || warn "Не удалось подготовить Freeze. Сохраню текстовые логи."
+    ensure_renderer || warn "Не удалось подготовить рендерер. Сохраню текстовые логи."
     render_pngs sysinfo.txt
 
     info "Тестов к запуску: ${#SELECTED[@]} (${SELECTED[*]})"
@@ -1313,7 +1231,7 @@ main() {
     make_summary
     report_status=0
     make_zip || report_status=$?
-    cleanup_freeze
+    cleanup_renderer
 
     # Отчёт готов и архив собран: с терминалом возвращаемся в меню,
     # без терминала (CI, пайп) завершаемся.

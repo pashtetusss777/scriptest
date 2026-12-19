@@ -41,8 +41,8 @@ jobs:
               exit 1
             fi
           }
-          check amd64 "$(awk '/Linux\/x86_64\)/{f=1} f && /hash=/{sub(/.*hash=/,""); print; exit}' scriptest.sh)"
-          check arm64 "$(awk '/Linux\/aarch64\|Linux\/arm64\)/{f=1} f && /hash=/{sub(/.*hash=/,""); print; exit}' scriptest.sh)"
+          check amd64 "$(awk '/Linux\/x86_64\)/{f=1} f && /hash=/{sub(/.*hash=/,""); gsub(/[^0-9a-f]/,""); print; exit}' scriptest.sh)"
+          check arm64 "$(awk '/Linux\/(aarch64|arm64)\)/{f=1} f && /hash=/{sub(/.*hash=/,""); gsub(/[^0-9a-f]/,""); print; exit}' scriptest.sh)"
       - name: Опубликовать релиз
         env:
           GH_TOKEN: ${{ github.token }}
