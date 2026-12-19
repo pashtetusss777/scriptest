@@ -59,6 +59,10 @@ printf 'q\n' | timeout 10 script -qec 'cat scriptest.sh | bash' /dev/null > "$sc
   die "Не удалось выйти из меню при запуске через пайп."
 [ "$(grep -c 'Доступные тесты' "$scratch/menu")" = 1 ] && grep -Fq 'Выход.' "$scratch/menu" ||
   die "Меню не приняло ввод или перерисовалось."
+items="$(sed -E $'s/\033\\[[0-9;]*m//g' "$scratch/menu" |
+  awk '$1 ~ /^([1-9][0-9]*|a|f|t)\)$/ {print $1}' | paste -sd ' ')"
+[[ "$items" == '1) 2) 3) 4) 5) 6) 7) 8) 9) 10) 11) 12) 13) a) f) t)' ]] ||
+  die "Нарушен порядок тестов и наборов в меню: $items"
 printf '0\nq\n' | timeout 10 script -qec 'cat scriptest.sh | bash' /dev/null > "$scratch/toggle-menu" ||
   die "Не удалось переключить скриншоты в меню."
 grep -qF $'\033[32mВКЛ\033[0m' "$scratch/toggle-menu" &&

@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.4.1"
+VERSION="0.4.2"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -1595,15 +1595,10 @@ menu() {
     print_banner
     echo
     printf '  %bДоступные тесты%b\n' "${C_BOLD}" "${C_RESET}"
-    printf '  %b f)%b Быстрые тесты: 1) sysbench · 10) CPU Steal · 11) RAM · 12) сеть\n' "$C_OK" "$C_RESET"
     echo
     local i=1 t id title tmo mins name desc
     for t in "${TESTS[@]}"; do
       IFS='|' read -r id title tmo <<< "$t"
-      if [[ ",$QUICK_TESTS," == *",$id,"* ]]; then
-        i=$((i+1))
-        continue
-      fi
       mins=$(( (tmo + 59) / 60 ))
       name="${title%% — *}"
       desc="${title#* — }"
@@ -1613,8 +1608,9 @@ menu() {
       i=$((i+1))
     done
     echo
-    printf '  %b a)%b %sВсе основные тесты%s\n' \
+    printf '  %b a)%b %sВсе основные тесты: 2–9, 13%s\n' \
       "${C_OK}${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
+    printf '  %b f)%b Быстрые тесты: 1, 10, 11, 12\n' "$C_OK" "$C_RESET"
     printf '  %b t)%b Telegram-тесты: 1, 2, 3, 6, 7, 10, 13 (РКН)\n' "$C_OK" "$C_RESET"
     local screenshots="Скриншоты и ZIP" state="ВЫКЛ" state_color="$C_ERR"
     (( MAKE_ZIP )) || screenshots="Скриншоты (без ZIP)"
