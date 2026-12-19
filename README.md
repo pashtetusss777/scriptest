@@ -81,7 +81,7 @@ flowchart LR
 | # | Тест | Что проверяет |
 |---|------|---------------|
 | 1 | sysbench | Процессор (`sysbench cpu run --threads=1`), чтобы понять % выделенного CPU |
-| 2 | ipcheck | Блокировки IP зарубежными сервисами ([IP.Check.Place](https://ip.check.place)) |
+| 2 | ipcheck | Блокировки IP зарубежными сервисами ([IP.Check.Place](https://ip.check.place)). Отдельные скриншоты для IPv4 и IPv6, без рекламы и прогресс-бара |
 | 3 | ipregion | Какой регион видят сайты по IP |
 | 4 | dpi | Блокировка по DPI (для российских серверов) |
 | 5 | insta | Блокировка аудио в Instagram |

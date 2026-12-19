@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.23"
+VERSION="0.3.24"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -701,28 +701,19 @@ stdbuf_ok() {
   [ "$STDBUF_OK" = 1 ]
 }
 
-# run_test <id> <title> <timeout> <command>
-run_test() {
-  local id="$1" title="$2" tmo="$3" cmd="$4"
-  local log="$OUT/$id.txt" start duration status rc
-
-  # Лог содержит только заголовок теста и его вывод: шапка с характеристиками
-  # сервера - отдельный скрин sysinfo.png, дублировать её перед каждым тестом не нужно.
+write_log_header() {
   {
     echo "================================================================"
-    echo "  $title"
+    echo "  $2"
     echo "================================================================"
-  } > "$log" || die "Не удалось записать $log"
+  } > "$1" || die "Не удалось записать $1"
+}
 
-  info ">> $title (лимит $(format_duration "$tmo"))"
-  start=$SECONDS
-  local label="$title"
-  if [ "${TEST_TOTAL:-0}" -gt 0 ]; then
-    label="[$TEST_NO/$TEST_TOTAL] ${title%% — *}"
-  fi
-  # Отдельная группа позволяет остановить и потомков теста.
-  # Тест пишет во временный файл, а не в FIFO: если потомок оставит фоновый
-  # процесс с открытым stdout, ожидание конца записи не зависнет навсегда.
+# run_job <id> <label> <timeout> <cmd> <log>
+# Запускает тест в отдельной группе, показывает живой вывод и дописывает
+# очищенный вывод в лог. Код возврата — код теста (125 — сбой запуска/лога).
+run_job() {
+  local id="$1" label="$2" tmo="$3" cmd="$4" log="$5"
   (
     work="$(mktemp -d "$OUT/.bench-$id-XXXXXX")" || exit 125
     trap 'rm -rf -- "$work"' EXIT
@@ -746,39 +737,131 @@ run_test() {
     sanitize_stream < raw >> "$log" || exit 125
     exit "$rc"
   )
+}
+
+# status_from_rc <rc> <log>
+status_from_rc() {
+  local rc="$1" log="$2"
+  if (( rc == 124 || rc == 137 )); then printf 'TIMEOUT'
+  elif (( rc >= 128 )); then printf 'KILLED'
+  elif (( rc != 0 )) || [ ! -s "$log" ]; then printf 'FAILED'
+  else printf 'OK'; fi
+}
+
+announce_result() {
+  local id="$1" rc="$2" status="$3" duration="$4"
+  case "$status" in
+    TIMEOUT) warn "Тест '$id' прерван по таймауту ($duration)." ;;
+    KILLED)  warn "Тест '$id' убит сигналом SIG$((rc - 128)) ($duration)." ;;
+    FAILED)
+      if (( rc != 0 )); then warn "Тест '$id' завершился с ошибкой (код $rc, $duration)."
+      else warn "Тест '$id' не выдал результатов ($duration)."; fi ;;
+    OK) ok "Тест '$id' завершён ($duration)." ;;
+  esac
+}
+
+# run_test <id> <title> <timeout> <command>
+run_test() {
+  local id="$1" title="$2" tmo="$3" cmd="$4"
+  local log="$OUT/$id.txt" start duration status rc
+
+  # Лог содержит только заголовок теста и его вывод: шапка с характеристиками
+  # сервера - отдельный скрин sysinfo.png, дублировать её перед каждым тестом не нужно.
+  write_log_header "$log" "$title"
+  info ">> $title (лимит $(format_duration "$tmo"))"
+  start=$SECONDS
+  local label="$title"
+  if [ "${TEST_TOTAL:-0}" -gt 0 ]; then
+    label="[$TEST_NO/$TEST_TOTAL] ${title%% — *}"
+  fi
+  run_job "$id" "$label" "$tmo" "$cmd" "$log"
   rc=$?
   if (( rc == 130 )); then exit 130; fi
   if (( rc == 125 )); then die "Не удалось запустить тест или сохранить вывод в $log"; fi
   local elapsed=$((SECONDS - start))
   TESTS_ELAPSED=$((TESTS_ELAPSED + elapsed))
   duration="$(format_duration "$elapsed")"
-
-  # IPQuality оставляет код 1, если последняя проверка IPv6 пропущена.
-  if [[ "$id" == ipcheck && "$rc" -eq 1 ]] && grep -qF 'Thanks for running xy scripts!' "$log"; then
-    rc=0
-  fi
-
-  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-    status="TIMEOUT"
-    warn "Тест '$id' прерван по таймауту ($duration)."
-  elif [ "$rc" -ge 128 ]; then
-    status="KILLED"
-    warn "Тест '$id' убит сигналом SIG$((rc - 128)) ($duration)."
-  elif [ "$rc" -ne 0 ]; then
-    status="FAILED"
-    warn "Тест '$id' завершился с ошибкой (код $rc, $duration)."
-  elif [ ! -s "$log" ]; then
-    status="FAILED"
-    warn "Тест '$id' не выдал результатов ($duration)."
-  else
-    status="OK"
-    ok "Тест '$id' завершён ($duration)."
-  fi
+  status="$(status_from_rc "$rc" "$log")"
+  announce_result "$id" "$rc" "$status" "$duration"
   printf '\n[scriptest] %s · %s\n' "$status" "$duration" >> "$log" ||
     die "Не удалось дописать $log"
   [[ " ${REPORT_LOGS[*]} " == *" $id.txt "* ]] || REPORT_LOGS+=("$id.txt")
   RESULTS+=("$id|$status|$duration")
   render_pngs "$id.txt"
+}
+
+# IP Check Place (IPQuality) спамит рекламой и прогресс-баром в stderr: глушим
+# его и запускаем отдельно для IPv4 и IPv6, чтобы получить два чистых скриншота.
+run_ipcheck() {
+  local title="$1" tmo="$2" start=$SECONDS
+  local -a logs=() statuses=()
+  local -a fams=(v4 v6) flags=(-4 -6) names=(IPv4 IPv6)
+  local idx fam flag name log label rc part_start part_elapsed pdur pstatus
+  local status duration total_elapsed rem bad_rc=0
+
+  info ">> $title (лимит $(format_duration "$tmo"))"
+  for idx in 0 1; do
+    fam="${fams[$idx]}"; flag="${flags[$idx]}"; name="${names[$idx]}"
+    rem=$(( tmo - (SECONDS - start) ))
+    if (( rem < 1 )); then
+      warn "IP Check Place: на $name не осталось времени — пропускаю."
+      break
+    fi
+    log="$OUT/ipcheck-$fam.txt"
+    write_log_header "$log" "$title · $name"
+    label="${title%% — *} — $name"
+    if [ "${TEST_TOTAL:-0}" -gt 0 ]; then
+      label="[$TEST_NO/$TEST_TOTAL] $label"
+    fi
+    part_start=$SECONDS
+    run_job "ipcheck-$fam" "$label" "$rem" \
+      "bash <(curl -Ls IP.Check.Place 2>/dev/null) -l en $flag 2>/dev/null" "$log"
+    rc=$?
+    if (( rc == 130 )); then exit 130; fi
+    if (( rc == 125 )); then die "Не удалось запустить тест или сохранить вывод в $log"; fi
+    part_elapsed=$((SECONDS - part_start))
+    pdur="$(format_duration "$part_elapsed")"
+    if (( rc == 40 || rc == 60 )) || grep -qF "$name is not available!" "$log"; then
+      warn "IP Check Place: $name недоступен — скриншот пропущен."
+      rm -f -- "$log"
+      continue
+    fi
+    # IPQuality возвращает 1 после успешного отчёта, если проверка не прошла.
+    if (( rc == 1 )) && grep -qF 'Thanks for running xy scripts!' "$log"; then
+      rc=0
+    fi
+    if (( rc == 0 )) && ! grep -qF 'IP QUALITY CHECK REPORT' "$log"; then
+      rc=1
+    fi
+    pstatus="$(status_from_rc "$rc" "$log")"
+    if [[ "$pstatus" != OK && "$bad_rc" -eq 0 ]]; then bad_rc=$rc; fi
+    printf '\n[scriptest] %s · %s\n' "$pstatus" "$pdur" >> "$log" ||
+      die "Не удалось дописать $log"
+    logs+=("ipcheck-$fam.txt")
+    statuses+=("$pstatus")
+  done
+
+  total_elapsed=$((SECONDS - start))
+  TESTS_ELAPSED=$((TESTS_ELAPSED + total_elapsed))
+  duration="$(format_duration "$total_elapsed")"
+  status=FAILED
+  if (( ${#statuses[@]} > 0 )); then
+    status=OK
+    for pstatus in "${statuses[@]}"; do
+      case "$pstatus" in
+        OK) ;;
+        TIMEOUT) status=TIMEOUT ;;
+        KILLED) [[ "$status" == TIMEOUT ]] || status=KILLED ;;
+        *) [[ "$status" == TIMEOUT || "$status" == KILLED ]] || status=FAILED ;;
+      esac
+    done
+  fi
+  announce_result ipcheck "$bad_rc" "$status" "$duration"
+  RESULTS+=("ipcheck|$status|$duration")
+  for log in ${logs[@]+"${logs[@]}"}; do
+    [[ " ${REPORT_LOGS[*]:-} " == *" $log "* ]] || REPORT_LOGS+=("$log")
+  done
+  if (( ${#logs[@]} > 0 )); then render_pngs "${logs[@]}"; fi
 }
 
 # run_speed <id> <title> <timeout> <primary_cmd> <fallback_cmd>
@@ -814,7 +897,7 @@ run_test_by_id() {
   title="$(test_field "$id" title)"
   tmo="$(test_field "$id" tmo)"
   case "$id" in
-    ipcheck)     run_test "$id" "$title" "$tmo" "bash <(curl -Ls IP.Check.Place) -l en" ;;
+    ipcheck)     run_ipcheck "$title" "$tmo" ;;
     # ipregion включает цвета только если stdout — терминал. В логе его нет,
     # поэтому убираем проверку -t 1 прямо в скачиваемом скрипте (NO_COLOR работает).
     ipregion)

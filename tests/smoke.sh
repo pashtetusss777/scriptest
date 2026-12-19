@@ -128,14 +128,74 @@ run_test deadline 'Лимит времени' 1 'touch transient.txt; sleep 5'
 [[ "${RESULTS[0]}" == 'speed-test|FAILED|'* &&
    "${RESULTS[1]}" == 'speed-test-fallback|OK|'* &&
    "${RESULTS[2]}" == 'deadline|TIMEOUT|'* ]] || die "Неверные итоги тестов."
+ipcheck_stub="$scratch/ipcheck-stub.sh"
+cat > "$ipcheck_stub" <<'SH'
+#!/bin/bash
+printf '\033[36m[progress] 33%%\033[0m\r' >&2
+printf 'SPONSOR SPAM\n' >&2
+case " $* " in
+  *" -4 "*)
+    if [ -n "${IPCHECK_NO4:-}" ]; then printf 'ERROR: IPv4 is not available!\n'; exit 40; fi
+    printf '\033[1mIP QUALITY CHECK REPORT: \033[36m203.0.113.10\033[0m\n'
+    printf '  IPv4 body\n'
+    printf '. Thanks for running xy scripts!\n'
+    exit "${IPCHECK_RC4:-0}"
+    ;;
+  *" -6 "*)
+    if [ -n "${IPCHECK_NO6:-}" ]; then printf 'ERROR: IPv6 is not available!\n'; exit 60; fi
+    printf '\033[1mIP QUALITY CHECK REPORT: \033[36m2001:db8::1\033[0m\n'
+    printf '  IPv6 body\n'
+    printf '. Thanks for running xy scripts!\n'
+    exit "${IPCHECK_RC6:-0}"
+    ;;
+esac
+exit 2
+SH
+chmod +x "$ipcheck_stub"
 (
   OUT="$(mktemp -d "$scratch/ipcheck-XXXXXX")" || exit 1
   MAKE_PNG=0
   RESULTS=()
-  run_test ipcheck 'IPQuality без IPv6' 5 'printf "\033[3mIP Checks Today: 1. Thanks for running xy scripts!\033[0m\n"; exit 1'
-  run_test ipcheck 'Незавершённый IPQuality' 5 'echo "IP QUALITY CHECK REPORT:"; exit 1'
-  [[ "${RESULTS[0]}" == 'ipcheck|OK|'* && "${RESULTS[1]}" == 'ipcheck|FAILED|'* ]]
-) || die "Неверный статус IPQuality при коде 1."
+  REPORT_LOGS=(sysinfo.txt)
+  REPORT_IMAGES=()
+  export IPCHECK_STUB="$ipcheck_stub" IPCHECK_RC4=1
+  curl() {
+    [[ "$*" == *IP.Check.Place* ]] || return 1
+    cat "$IPCHECK_STUB"
+  }
+  export -f curl
+  run_ipcheck 'IP Check Place — блокировки IP зарубежными сервисами' 30
+  [[ "${RESULTS[0]}" == 'ipcheck|OK|'* ]] || exit 1
+  [[ "${REPORT_LOGS[*]}" == *'ipcheck-v4.txt'* &&
+     "${REPORT_LOGS[*]}" == *'ipcheck-v6.txt'* ]] || exit 2
+  for fam in v4 v6; do
+    log="$OUT/ipcheck-$fam.txt"
+    grep -qF 'IP QUALITY CHECK REPORT' "$log" || exit 3
+    grep -qF '[scriptest] OK · ' "$log" || exit 4
+    ! grep -qF 'SPONSOR SPAM' "$log" || exit 5
+    ! grep -qF 'progress' "$log" || exit 6
+  done
+  grep -qF 'IPv4 body' "$OUT/ipcheck-v4.txt" && ! grep -qF 'IPv6 body' "$OUT/ipcheck-v4.txt" || exit 7
+  grep -qF 'IPv6 body' "$OUT/ipcheck-v6.txt" && ! grep -qF 'IPv4 body' "$OUT/ipcheck-v6.txt" || exit 8
+) || die "IP Check Place не разделил отчёты IPv4/IPv6 или пропустил рекламу."
+(
+  OUT="$(mktemp -d "$scratch/ipcheck-no6-XXXXXX")" || exit 1
+  MAKE_PNG=0
+  RESULTS=()
+  REPORT_LOGS=(sysinfo.txt)
+  REPORT_IMAGES=()
+  export IPCHECK_STUB="$ipcheck_stub" IPCHECK_NO6=1
+  curl() {
+    [[ "$*" == *IP.Check.Place* ]] || return 1
+    cat "$IPCHECK_STUB"
+  }
+  export -f curl
+  run_ipcheck 'IP Check Place — блокировки IP зарубежными сервисами' 30
+  [[ "${RESULTS[0]}" == 'ipcheck|OK|'* ]] || exit 1
+  [[ "${REPORT_LOGS[*]}" == *'ipcheck-v4.txt'* &&
+     "${REPORT_LOGS[*]}" != *'ipcheck-v6.txt'* ]] || exit 2
+  [ -s "$OUT/ipcheck-v4.txt" ] && [ ! -e "$OUT/ipcheck-v6.txt" ] || exit 3
+) || die "IP Check Place не пропустил недоступный IPv6."
 (
   OUT="$(mktemp -d "$scratch/geocheck-XXXXXX")" || exit 1
   MAKE_PNG=0
