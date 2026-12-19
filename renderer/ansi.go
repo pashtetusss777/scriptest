@@ -115,11 +115,11 @@ func layout(r io.Reader, t theme, version string) ([][]cell, int, error) {
 	s := style{fg: t.text}
 	for first := true; scanner.Scan(); first = false {
 		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if first && version != "" && line == "scriptest v"+version {
-			continue
-		}
 		if first {
 			line = strings.TrimPrefix(line, "\ufeff")
+			if version != "" && line == "scriptest v"+version {
+				continue
+			}
 		}
 		rows = append(rows, nil)
 		for len(line) > 0 {

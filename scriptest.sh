@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.29"
+VERSION="0.3.30"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -167,7 +167,6 @@ parse_flags() {
       --workdir)    need_arg "$@"; OUT="$2"; shift 2 ;;
       -h|--help)    usage; exit 0 ;;
       -v|--version) echo "scriptest v$VERSION"; exit 0 ;;
-      --banner)     print_banner; exit 0 ;;
       *)            err "Неизвестный флаг: $1"; usage; exit 1 ;;
     esac
   done
@@ -230,7 +229,7 @@ default_iface() {
   elif [ -x /sbin/ip ]; then bin="/sbin/ip"
   fi
   [ -n "$bin" ] || return 0
-  "$bin" route show default 2>/dev/null | awk '{print $5; exit}'
+  "$bin" route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'
 }
 
 set_qdisc() {
@@ -278,8 +277,8 @@ enable_bbr() {
   note="$($SUDO grep -m1 '^# scriptest: было ' "$BBR_CONF" 2>/dev/null || true)"
   [ -n "$note" ] || note="# scriptest: было cc=${cc:-?} qdisc=${qdisc:-?}"
 
-  if ! printf '%s\nnet.core.default_qdisc=cake\nnet.ipv4.tcp_congestion_control=bbr\n' "$note" |
-       $SUDO tee "$BBR_CONF" >/dev/null; then
+  if ! (umask 022; printf '%s\nnet.core.default_qdisc=cake\nnet.ipv4.tcp_congestion_control=bbr\n' "$note" |
+       $SUDO tee "$BBR_CONF" >/dev/null); then
     warn "Не удалось записать $BBR_CONF."
     return 1
   fi
@@ -301,8 +300,8 @@ enable_bbr() {
     qdisc="cake"
   else
     qdisc="fq_codel"
-    printf '%s\nnet.core.default_qdisc=%s\nnet.ipv4.tcp_congestion_control=bbr\n' "$note" "$qdisc" |
-      $SUDO tee "$BBR_CONF" >/dev/null
+    (umask 022; printf '%s\nnet.core.default_qdisc=%s\nnet.ipv4.tcp_congestion_control=bbr\n' "$note" "$qdisc" |
+      $SUDO tee "$BBR_CONF" >/dev/null)
     sysctl_write "net.core.default_qdisc=$qdisc" || true
     warn "Cake недоступен в этом ядре — оставил $qdisc."
   fi
@@ -387,42 +386,75 @@ detect_pkg() {
 }
 
 install_deps() {
-  local need=()
-  command -v curl >/dev/null 2>&1 || need+=("curl")
-  command -v wget >/dev/null 2>&1 || need+=("wget")
-  command -v zip  >/dev/null 2>&1 || need+=("zip")
-  command -v timeout >/dev/null 2>&1 || need+=("coreutils")
+  local need=() cmd
+  for cmd in curl wget zip unzip jq bc nc dig ip timeout; do
+    command -v "$cmd" >/dev/null 2>&1 || need+=("$cmd")
+  done
+  local need_sysbench=0
+  if ! command -v sysbench >/dev/null 2>&1 && [ "$PKG" != pacman ]; then
+    need_sysbench=1
+  fi
 
-  [ ${#need[@]} -eq 0 ] || info "Устанавливаю зависимости: ${need[*]}"
-  case "$PKG" in
-    apt)
-      $SUDO apt-get update -y >/dev/null 2>&1
-      $SUDO apt-get install -y curl wget zip unzip sysbench ca-certificates jq bc netcat-openbsd dnsutils iproute2 >/dev/null 2>&1
-      ;;
-    dnf)
-      $SUDO dnf install -y epel-release >/dev/null 2>&1 || true
-      $SUDO dnf install -y curl wget zip unzip sysbench jq bc nmap-ncat bind-utils iproute >/dev/null 2>&1
-      ;;
-    yum)
-      $SUDO yum install -y epel-release >/dev/null 2>&1 || true
-      $SUDO yum install -y curl wget zip unzip sysbench jq bc nmap-ncat bind-utils iproute >/dev/null 2>&1
-      ;;
-    pacman)
-      # sysbench в Arch только в AUR — ставим базу, sysbench пропустим
-      $SUDO pacman -Sy --noconfirm --needed curl wget zip unzip jq bc gnu-netcat bind iproute2 >/dev/null 2>&1
-      ;;
-    zypper)
-      $SUDO zypper --non-interactive install curl wget zip unzip sysbench jq bc netcat-openbsd bind-utils iproute2 >/dev/null 2>&1
-      ;;
-    apk)
-      $SUDO apk add curl wget zip unzip sysbench jq bc netcat-openbsd bind-tools iproute2 >/dev/null 2>&1
-      ;;
-    "")
-      warn "Пакетный менеджер не определён — зависимости не устанавливаю."
-      ;;
-  esac
+  if [ ${#need[@]} -eq 0 ] && (( ! need_sysbench )); then
+    return 0
+  fi
 
-  # Sysbench: если не поставился пакетом — предупреждаем (Arch/AUR-случай)
+  if [ -z "$PKG" ]; then
+    warn "Пакетный менеджер не определён — зависимости не устанавливаю."
+  else
+    local list=("${need[@]}")
+    (( need_sysbench )) && list+=("sysbench")
+    info "Устанавливаю зависимости: ${list[*]}"
+    case "$PKG" in
+      apt)
+        $SUDO apt-get update -y >/dev/null 2>&1 || true
+        if [ ${#need[@]} -gt 0 ]; then
+          $SUDO apt-get install -y curl wget zip unzip ca-certificates jq bc netcat-openbsd dnsutils iproute2 coreutils >/dev/null 2>&1 ||
+            warn "Не удалось установить часть базовых пакетов через apt."
+        fi
+        if (( need_sysbench )); then
+          $SUDO apt-get install -y sysbench >/dev/null 2>&1 || true
+        fi
+        ;;
+      dnf|yum)
+        if [ ${#need[@]} -gt 0 ]; then
+          $SUDO "$PKG" install -y curl wget zip unzip jq bc nmap-ncat bind-utils iproute coreutils >/dev/null 2>&1 ||
+            warn "Не удалось установить часть базовых пакетов через $PKG."
+        fi
+        if (( need_sysbench )); then
+          $SUDO "$PKG" install -y epel-release >/dev/null 2>&1 || true
+          $SUDO "$PKG" install -y sysbench >/dev/null 2>&1 || true
+        fi
+        ;;
+      pacman)
+        # sysbench в Arch только в AUR; -S --needed без -y избегает частичного обновления.
+        if [ ${#need[@]} -gt 0 ]; then
+          $SUDO pacman -S --noconfirm --needed curl wget zip unzip jq bc gnu-netcat bind iproute2 coreutils >/dev/null 2>&1 ||
+            warn "Не удалось установить часть базовых пакетов через pacman (при устаревшей базе выполни pacman -Syu)."
+        fi
+        ;;
+      zypper)
+        if [ ${#need[@]} -gt 0 ]; then
+          $SUDO zypper --non-interactive install curl wget zip unzip jq bc netcat-openbsd bind-utils iproute2 coreutils >/dev/null 2>&1 ||
+            warn "Не удалось установить часть базовых пакетов через zypper."
+        fi
+        if (( need_sysbench )); then
+          $SUDO zypper --non-interactive install sysbench >/dev/null 2>&1 || true
+        fi
+        ;;
+      apk)
+        if [ ${#need[@]} -gt 0 ]; then
+          $SUDO apk add curl wget zip unzip jq bc netcat-openbsd bind-tools iproute2 >/dev/null 2>&1 ||
+            warn "Не удалось установить часть базовых пакетов через apk."
+        fi
+        if (( need_sysbench )); then
+          $SUDO apk add sysbench >/dev/null 2>&1 || true
+        fi
+        ;;
+    esac
+  fi
+
+  # Sysbench: если не поставился пакетом — предупреждаем (Arch/AUR и минимальные репо)
   if ! command -v sysbench >/dev/null 2>&1; then
     warn "sysbench не найден — тест CPU будет пропущен."
   fi
@@ -439,6 +471,11 @@ cleanup_renderer() {
 
 ensure_renderer() {
   (( MAKE_PNG )) || return 0
+  if [ -n "$RENDER_BIN" ] && [ -x "$RENDER_BIN" ]; then
+    if [ -z "${SCRIPTEST_RENDER:-}" ] || [ "$RENDER_BIN" = "$SCRIPTEST_RENDER" ]; then
+      return 0
+    fi
+  fi
   # Для разработки и CI можно указать уже собранный бинарник.
   if [ -n "${SCRIPTEST_RENDER:-}" ] && [ -x "$SCRIPTEST_RENDER" ]; then
     RENDER_BIN="$SCRIPTEST_RENDER"
@@ -452,10 +489,10 @@ ensure_renderer() {
   case "$os/$arch" in
     Linux/x86_64)
       asset=scriptest-render-linux-amd64
-      hash=889f7c34413f31132541f004e0f7f417d364ca888884faaad2db27f9a2b6fc95 ;;
+      hash=0eb70c25ed434a43a9341186a0c96a07753477e343a23b87a7a968a2ac77beb6 ;;
     Linux/aarch64|Linux/arm64)
       asset=scriptest-render-linux-arm64
-      hash=40dbea7966f59f92ab0aba619b6c4ed7a84116faf8d7ef9b00627036b7b8bfe5 ;;
+      hash=4292ba810a41efb1614545451e83d883cb54b463c270c3dfb001373c5b8b9b27 ;;
     *) warn "Нет рендерера для $os/$arch. Оставлю текстовые логи."; return 1 ;;
   esac
   RENDER_DIR="$(mktemp -d)" || return 1
@@ -514,16 +551,20 @@ setup_workdir() {
   cpu_model="$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | sed 's/^ *//' || true)"
   [ -n "$cpu_model" ] || cpu_model="$(uname -m)"
   cores="$(nproc 2>/dev/null || echo '?')"
-  if command -v free >/dev/null 2>&1; then
-    ram_gb="$(free -b 2>/dev/null | awk '/Mem:/{printf "%d", $2/1073741824; exit}')"
-    [ -n "$ram_gb" ] || ram_gb="?"
-  else
-    ram_gb="?"
+  ram_gb="$(LC_ALL=C awk '$1 == "MemTotal:" { printf "%.1f", $2 / 1048576; exit }' /proc/meminfo 2>/dev/null)"
+  if [ -n "$ram_gb" ]; then
+    ram_gb="${ram_gb%.0}"
+  elif command -v free >/dev/null 2>&1; then
+    ram_gb="$(free -b 2>/dev/null | LC_ALL=C awk '/Mem:/{printf "%.1f", $2 / 1073741824; exit}')"
+    ram_gb="${ram_gb%.0}"
   fi
-  disk="$(df -h / 2>/dev/null | awk 'NR==2{print $2}')"
+  [ -n "$ram_gb" ] || ram_gb="?"
+  disk="$(df -Ph / 2>/dev/null | awk 'NR==2{print $2}')"
+  [ -n "$disk" ] || disk="?"
   ip="$(curl -4 -fs --max-time 10 https://ifconfig.me 2>/dev/null || curl -4 -fs --max-time 10 https://api.ipify.org 2>/dev/null || echo 'unknown')"
   kernel="$(uname -r)"
-  virt="$(systemd-detect-virt 2>/dev/null || echo '?')"
+  virt="$(systemd-detect-virt 2>/dev/null)" || true
+  [ -n "$virt" ] || virt="?"
 
   {
     echo "scriptest v$VERSION"
@@ -581,49 +622,6 @@ sanitize_stream() {
       else if (nb > 0) nb--
     }
   }
-  # Стандартные фоны 40-47 и 100-107 переводим в 48;2: так их понимают и
-  # терминал, и текстовый лог, и рендерер.
-  function sgr_params(params,   n, pa, i, v, res) {
-    if (params == "") params = "0"
-    if (params !~ /^[0-9;]+$/ || length(params) > 60) return esc "[0m"
-    n = split(params, pa, ";"); res = ""
-    for (i = 1; i <= n; i++) {
-      v = pa[i]
-      if (v == 38 || v == 48) {
-        # цвет или фон с палитрой/truecolor: копируем его параметры целиком,
-        # чтобы значения 40-47 внутри 48;2;R;G;B не принять за фон.
-        # Форма с colorspace (38;2;cs;R;G;B) занимает на один параметр больше.
-        if (pa[i+1] == 5) {
-          res = res v ";" pa[i+1] ";" pa[i+2] ";"; i += 2
-        } else if (pa[i+1] == 2) {
-          if (n - i - 1 == 4) { res = res v ";" pa[i+1] ";" pa[i+2] ";" pa[i+3] ";" pa[i+4] ";" pa[i+5] ";"; i += 5 }
-          else { res = res v ";" pa[i+1] ";" pa[i+2] ";" pa[i+3] ";" pa[i+4] ";"; i += 4 }
-        } else {
-          res = res v ";"
-        }
-      }
-      else if (v == "") continue
-      else if (v == 40) res = res "48;2;0;0;0;"
-      else if (v == 41) res = res "48;2;205;49;49;"
-      else if (v == 42) res = res "48;2;13;188;121;"
-      else if (v == 43) res = res "48;2;229;229;16;"
-      else if (v == 44) res = res "48;2;36;114;200;"
-      else if (v == 45) res = res "48;2;188;63;188;"
-      else if (v == 46) res = res "48;2;17;168;205;"
-      else if (v == 47) res = res "48;2;229;229;229;"
-      else if (v == 100) res = res "48;2;102;102;102;"
-      else if (v == 101) res = res "48;2;241;76;76;"
-      else if (v == 102) res = res "48;2;35;209;139;"
-      else if (v == 103) res = res "48;2;245;245;67;"
-      else if (v == 104) res = res "48;2;59;142;234;"
-      else if (v == 105) res = res "48;2;209;107;165;"
-      else if (v == 106) res = res "48;2;41;184;219;"
-      else if (v == 107) res = res "48;2;255;255;255;"
-      else res = res v ";"
-    }
-    sub(/;$/, "", res)
-    return esc "[" res "m"
-  }
   {
     line = $0
     # Завершающие CR — перевод строки, а не новый кадр.
@@ -641,11 +639,13 @@ sanitize_stream() {
         params = substr(body, 1, k - 1); final = substr(body, k, 1)
         line = substr(body, k + 1)
         if (final == "m") {
-          put(sgr_params(params))
+          if (params == "") params = "0"
+          if (params ~ /^[0-9;]+$/ && length(params) <= 60) put(esc "[" params "m")
+          else put(esc "[0m")
         } else if (final == "A") {
           cursor_up(params == "" ? 1 : params + 0)
         } else if (final == "K") {
-          cur = ""
+          if (params == "1" || params == "2") cur = ""
         }
         # прочие CSI (курсоры, режимы, очистка экрана) выбрасываем
       } else if (kind == "]") {
@@ -672,14 +672,21 @@ format_duration() {
   printf '%02d:%02d:%02d' "$((seconds / 3600))" "$((seconds / 60 % 60))" "$((seconds % 60))"
 }
 
-# GNU timeout умеет -k, а busybox до 1.35 нет: проверяем один раз и звеним
-# через обёртку, чтобы на Alpine каждый тест не падал мгновенно.
+# GNU timeout умеет -k и --foreground, а busybox — не всегда: проверяем отдельно,
+# чтобы на Alpine каждый тест не падал мгновенно.
 T_K=""
+T_FG=""
 timeout_has_k() {
   if [ -z "$T_K" ]; then
-    if timeout -k 1 true 2>/dev/null; then T_K=1; else T_K=0; fi
+    if timeout -k 1 1 true 2>/dev/null; then T_K=1; else T_K=0; fi
   fi
   [ "$T_K" = 1 ]
+}
+timeout_has_fg() {
+  if [ -z "$T_FG" ]; then
+    if timeout --foreground 1 true 2>/dev/null; then T_FG=1; else T_FG=0; fi
+  fi
+  [ "$T_FG" = 1 ]
 }
 timeout_run() {
   local k="$1" limit="$2"; shift 2
@@ -720,8 +727,10 @@ run_job() {
     # timeout у GNU уводит ребёнка в свою группу (setpgid): --foreground держит
     # его в группе раннера, иначе kill по группе после Ctrl+C его не достанет.
     # Запускаем сам бинарник: фон с функцией-обёрткой сломал бы группу раннера.
-    local -a timeout_cmd=(timeout "$tmo")
-    if timeout_has_k; then timeout_cmd=(timeout -k 15 --foreground "$tmo"); fi
+    local -a timeout_cmd=(timeout)
+    if timeout_has_k; then timeout_cmd+=(-k 15); fi
+    if timeout_has_fg; then timeout_cmd+=(--foreground); fi
+    timeout_cmd+=("$tmo")
     if stdbuf_ok; then timeout_cmd+=(stdbuf -oL -eL); fi
     : > raw || exit 125
     TMPDIR="$work" "${timeout_cmd[@]}" bash -o pipefail -c "$cmd" </dev/null > raw 2>&1 &
@@ -759,26 +768,29 @@ announce_result() {
 # run_test <id> <title> <timeout> <command>
 run_test() {
   local id="$1" title="$2" tmo="$3" cmd="$4"
-  local log="$OUT/$id.txt" start duration status rc
+  local log="$OUT/$id.txt" body="$OUT/.$id-body.txt" start duration status rc
 
   # Лог содержит только заголовок теста и его вывод: шапка с характеристиками
   # сервера - отдельный скрин sysinfo.png, дублировать её перед каждым тестом не нужно.
-  write_log_header "$log" "$title"
+  : > "$body" || die "Не удалось подготовить $body"
   info ">> $title (лимит $(format_duration "$tmo"))"
   start=$SECONDS
   local label="$title"
   if [ "${TEST_TOTAL:-0}" -gt 0 ]; then
     label="[$TEST_NO/$TEST_TOTAL] ${title%% — *}"
   fi
-  run_job "$id" "$label" "$tmo" "$cmd" "$log"
+  run_job "$id" "$label" "$tmo" "$cmd" "$body"
   rc=$?
-  if (( rc == 130 )); then exit 130; fi
-  if (( rc == 125 )); then die "Не удалось запустить тест или сохранить вывод в $log"; fi
+  if (( rc == 130 )); then rm -f -- "$body"; exit 130; fi
+  if (( rc == 125 )); then rm -f -- "$body"; die "Не удалось запустить тест или сохранить вывод в $log"; fi
   local elapsed=$((SECONDS - start))
   TESTS_ELAPSED=$((TESTS_ELAPSED + elapsed))
   duration="$(format_duration "$elapsed")"
-  status="$(status_from_rc "$rc" "$log")"
+  status="$(status_from_rc "$rc" "$body")"
   announce_result "$id" "$rc" "$status" "$duration"
+  write_log_header "$log" "$title"
+  cat "$body" >> "$log" || { rm -f -- "$body"; die "Не удалось записать $log"; }
+  rm -f -- "$body"
   printf '\n[scriptest] %s · %s\n' "$status" "$duration" >> "$log" ||
     die "Не удалось дописать $log"
   [[ " ${REPORT_LOGS[*]} " == *" $id.txt "* ]] || REPORT_LOGS+=("$id.txt")
@@ -811,7 +823,7 @@ run_ipcheck() {
     fi
     part_start=$SECONDS
     run_job "ipcheck-$fam" "$label" "$rem" \
-      "bash <(curl -Ls IP.Check.Place 2>/dev/null) -l en $flag 2>/dev/null" "$log"
+      "curl -fsSL https://ip.check.place 2>/dev/null > ipcheck.sh && bash ipcheck.sh -l en $flag 2>/dev/null" "$log"
     rc=$?
     if (( rc == 130 )); then exit 130; fi
     if (( rc == 125 )); then die "Не удалось запустить тест или сохранить вывод в $log"; fi
@@ -971,9 +983,9 @@ run_sysbench() {
 }
 
 run_yabs() {
-  local cmd="curl -sL yabs.sh | bash -s -- -4"
+  local cmd="curl -fsSL https://yabs.sh | bash -s -- -4"
   if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
-    cmd="curl -sL yabs.sh | $SUDO bash -s -- -4"
+    cmd="curl -fsSL https://yabs.sh | $SUDO bash -s -- -4"
   fi
   run_test "yabs" "$(test_field yabs title)" "$(test_field yabs tmo)" "$cmd"
 }
@@ -991,10 +1003,10 @@ run_test_by_id() {
       grep -qF $'\033[' "$OUT/$id.txt" ||
         warn "В логе ipregion нет ANSI-цветов — замена '-t 1' могла перестать работать."
       ;;
-    dpi)         run_test "$id" "$title" "$tmo" "bash <(wget -qO- https://github.com/vernette/censorcheck/raw/master/censorcheck.sh) --mode dpi" ;;
-    insta)       run_test "$id" "$title" "$tmo" "bash <(curl -L -s https://bench.openode.xyz/checker_inst.sh)" ;;
-    speed-ru)    run_test "$id" "$title" "$tmo" "wget -qO- bench.tlab.pw | bash" ;;
-    speed-world) run_speed "$id" "$title" "$tmo" "wget -qO- bench.sh | bash" "wget -qO- speed.tlab.pw | bash" ;;
+    dpi)         run_test "$id" "$title" "$tmo" "wget -qO- https://github.com/vernette/censorcheck/raw/master/censorcheck.sh > dpi.sh && bash dpi.sh --mode dpi" ;;
+    insta)       run_test "$id" "$title" "$tmo" "curl -fsSL https://bench.openode.xyz/checker_inst.sh > insta.sh && bash insta.sh" ;;
+    speed-ru)    run_test "$id" "$title" "$tmo" "wget -qO- https://bench.tlab.pw | bash" ;;
+    speed-world) run_speed "$id" "$title" "$tmo" "wget -qO- https://bench.sh | bash" "wget -qO- https://speed.tlab.pw | bash" ;;
     yabs)        run_yabs ;;
     geocheck)
       # GeoCheck отключает цвета при записи в файл. В контейнер его лаунчер
@@ -1175,20 +1187,6 @@ make_zip() {
   fi
 }
 
-print_results() {
-  info "Итоги:"
-  local r id st duration
-  for r in ${RESULTS[@]+"${RESULTS[@]}"}; do
-    IFS='|' read -r id st duration <<< "$r"
-    case "$st" in
-      OK)      ok   "  $id · $st · $duration" ;;
-      SKIPPED) warn "  $id · $st" ;;
-      *)       warn "  $id · $st · $duration" ;;
-    esac
-  done
-  info "Общее время тестов: $(format_duration "$TESTS_ELAPSED")"
-}
-
 # ----------------------------------------------------------------------------
 # Баннер / меню
 # ----------------------------------------------------------------------------
@@ -1270,6 +1268,7 @@ utilities_menu() {
 }
 
 menu() {
+  local notice=""
   while true; do
     clear_screen
     print_banner
@@ -1298,6 +1297,10 @@ menu() {
     printf '  %b q)%b Выход\n' "${C_BOLD}" "${C_RESET}"
     echo
     printf '  %b─────────────────────────────────────────────────%b\n' "${C_DIM}" "${C_RESET}"
+    if [ -n "$notice" ]; then
+      warn "$notice"
+      notice=""
+    fi
     printf '  %b▸%b Номера через запятую · a — все · 0 — скрины · u — утилиты · q — выход: ' "${C_INFO}" "${C_RESET}"
     local choice
     read -r choice || return 1
@@ -1322,10 +1325,10 @@ menu() {
         local -a mapped=()
         for item in "${picked[@]}"; do
           n="$(echo "$item" | tr -d ' ')"
-          if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le ${#TESTS[@]} ]; then
-            mapped+=("${TESTS[$((n-1))]%%|*}")
+          if [[ "$n" =~ ^[0-9]+$ ]] && (( 10#$n >= 1 && 10#$n <= ${#TESTS[@]} )); then
+            mapped+=("${TESTS[$((10#$n - 1))]%%|*}")
           else
-            warn "Некорректный номер: $item"; bad=1
+            notice="Некорректный номер: $item"; bad=1
           fi
         done
         [ $bad -eq 0 ] && [ ${#mapped[@]} -gt 0 ] && { SELECTED=("${mapped[@]}"); return; }
@@ -1385,17 +1388,19 @@ main() {
     fi
   fi
 
+  local bbr_offered=0
   choose_tests
-  if (( ASK_BBR )); then
-    offer_bbr
-    ASK_BBR=0   # BBR спрашиваем один раз за сессию, а не перед каждым кругом
-  fi
   detect_pkg
   install_deps
   umask 077
   trap cleanup_renderer EXIT
 
   while true; do
+    if (( ASK_BBR && ! bbr_offered )); then
+      offer_bbr
+      bbr_offered=1
+      ASK_BBR=0   # BBR спрашиваем один раз за сессию, а не перед каждым кругом
+    fi
     RESULTS=()
     TESTS_ELAPSED=0
     REPORT_IMAGES=()
@@ -1415,11 +1420,13 @@ main() {
     make_summary
     report_status=0
     make_zip || report_status=$?
-    cleanup_renderer
 
     # Отчёт готов и архив собран: с терминалом возвращаемся в меню,
-    # без терминала (CI, пайп) завершаемся.
+    # без терминала (CI, пайп) или с непустым --workdir завершаемся.
     (( interactive )) || return "$report_status"
+    if (( ! OUT_CREATED )) && ! (shopt -s dotglob nullglob; files=("$OUT"/*); ((${#files[@]} == 0))); then
+      return "$report_status"
+    fi
     printf '\n  %bEnter - вернуться в меню, Ctrl+C - выход%b\n\n' "${C_DIM}" "${C_RESET}"
     read -r _ || break
     if (( OUT_CREATED )); then OUT=""; fi

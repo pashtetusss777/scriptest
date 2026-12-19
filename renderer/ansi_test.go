@@ -8,11 +8,11 @@ import (
 
 func TestLayoutColors(t *testing.T) {
 	dark := themes["dark"]
-	rows, cols, err := layout(strings.NewReader("\x1b[32mOK\x1b[0m \x1b[38;2;1;2;3mX\x1b[48;5;196mY\x1b[0m\n"), dark, "")
+	rows, cols, err := layout(strings.NewReader("\x1b[32mOK\x1b[0m \x1b[38;2;1;2;3mX\x1b[48;5;196mY\x1b[41mZ\x1b[0m\n"), dark, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cols != 5 || len(rows) != 1 {
+	if cols != 6 || len(rows) != 1 {
 		t.Fatalf("cols=%d rows=%d", cols, len(rows))
 	}
 	got := rows[0]
@@ -24,6 +24,9 @@ func TestLayoutColors(t *testing.T) {
 	}
 	if got[4].bg != (color.RGBA{255, 0, 0, 255}) {
 		t.Fatalf("фон 256-палитры не разобран: %+v", got[4])
+	}
+	if got[5].bg != dark.palette[1] {
+		t.Fatalf("стандартный фон не взял палитру темы: %+v", got[5])
 	}
 }
 

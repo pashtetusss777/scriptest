@@ -24,8 +24,8 @@ const (
 	minWindowWidth = 300.0
 	cornerRadius   = 10.0
 	footerBottom   = 20.0
-	maxWidth       = 4000
-	maxHeight      = 70000
+	maxWidth       = 6000
+	maxHeight      = 170000
 )
 
 type renderer struct {
@@ -145,9 +145,8 @@ func newRenderer(t theme, rows [][]cell, cols int, scale int, version string) (*
 	return r, nil
 }
 
-// row рисует одну полосу пикселей высотой 1. Память не зависит от высоты лога.
-func (r *renderer) row(y int) []byte {
-	buf := make([]byte, r.w*4)
+// renderRow рисует одну полосу пикселей высотой 1 в буфер buf. Память не зависит от высоты лога.
+func (r *renderer) renderRow(buf []byte, y int) {
 	c := r.t.canvas
 	for i := 0; i < len(buf); i += 4 {
 		buf[i], buf[i+1], buf[i+2], buf[i+3] = c.R, c.G, c.B, 255
@@ -155,7 +154,6 @@ func (r *renderer) row(y int) []byte {
 	r.drawWindow(buf, y)
 	r.drawText(buf, y)
 	r.drawFooter(buf, y)
-	return buf
 }
 
 func blendAt(buf []byte, x int, c color.RGBA, a uint32) {
@@ -226,12 +224,8 @@ func (r *renderer) drawWindow(buf []byte, y int) {
 	dotY := r.winT + 12*r.scale
 	dotR := 5.5 * r.scale
 	for i, c := range [...]color.RGBA{rgb(0xff5a54), rgb(0xe6bf29), rgb(0x52c12b)} {
-		drawDot(buf, r.winL+(14+19*float64(i))*r.scale, dotY, dotR, c, y)
+		drawCircle(buf, r.winL+(14+19*float64(i))*r.scale, dotY, dotR, c, y)
 	}
-}
-
-func drawDot(buf []byte, cx, cy, radius float64, c color.RGBA, y int) {
-	drawCircle(buf, cx, cy, radius, c, y)
 }
 
 func drawCircle(buf []byte, cx, cy, radius float64, c color.RGBA, y int) {

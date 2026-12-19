@@ -5,16 +5,16 @@ import (
 	"image/color"
 )
 
-// pngImage отдаёт кодировщику PNG по одной строке и хранит только несколько
-// последних, поэтому длинный лог не требует памяти на всё полотно.
+// pngImage отдаёт кодировщику PNG по одной строке в один переиспользуемый
+// буфер, поэтому длинный лог не требует памяти на всё полотно и лишних аллокаций.
 type pngImage struct {
 	r     *renderer
-	cache map[int][]byte
-	order []int
+	lastY int
+	buf   []byte
 }
 
 func newImage(r *renderer) *pngImage {
-	return &pngImage{r: r, cache: make(map[int][]byte, 8)}
+	return &pngImage{r: r, lastY: -1, buf: make([]byte, r.w*4)}
 }
 
 func (m *pngImage) ColorModel() color.Model { return color.RGBAModel }
@@ -22,19 +22,13 @@ func (m *pngImage) Bounds() image.Rectangle { return image.Rect(0, 0, m.r.w, m.r
 func (m *pngImage) Opaque() bool            { return true }
 
 func (m *pngImage) At(x, y int) color.Color {
-	row := m.cache[y]
-	if row == nil {
-		row = m.r.row(y)
-		if len(m.order) >= 8 {
-			delete(m.cache, m.order[0])
-			m.order = m.order[1:]
-		}
-		m.cache[y] = row
-		m.order = append(m.order, y)
+	if y != m.lastY {
+		m.r.renderRow(m.buf, y)
+		m.lastY = y
 	}
 	i := x * 4
-	if i < 0 || i+3 >= len(row) {
+	if i < 0 || i+3 >= len(m.buf) {
 		return color.RGBA{}
 	}
-	return color.RGBA{row[i], row[i+1], row[i+2], 255}
+	return color.RGBA{m.buf[i], m.buf[i+1], m.buf[i+2], 255}
 }

@@ -140,3 +140,26 @@ func TestLayoutRejectsHugeLog(t *testing.T) {
 		t.Fatal("слишком длинный лог принят")
 	}
 }
+
+func TestRendererAcceptsMaxRowsAndScales(t *testing.T) {
+	var b strings.Builder
+	for range maxRows {
+		b.WriteString("a\n")
+	}
+	rows, cols, err := layout(strings.NewReader(b.String()), themes["dark"], "0.3.30")
+	if err != nil {
+		t.Fatalf("layout на %d строках: %v", maxRows, err)
+	}
+	if _, err := newRenderer(themes["dark"], rows, cols, 2, "0.3.30"); err != nil {
+		t.Fatalf("newRenderer(scale=2) отклонил %d строк: %v", maxRows, err)
+	}
+	wideRows, wideCols, err := layout(strings.NewReader(strings.Repeat("A", columns)+"\n"), themes["dark"], "0.3.30")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scale := range []int{1, 2, 3, 4} {
+		if _, err := newRenderer(themes["dark"], wideRows, wideCols, scale, "0.3.30"); err != nil {
+			t.Fatalf("newRenderer(scale=%d, cols=%d): %v", scale, wideCols, err)
+		}
+	}
+}

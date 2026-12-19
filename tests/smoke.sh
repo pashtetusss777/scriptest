@@ -18,6 +18,14 @@ source ./scriptest.sh
   choose_tests <<< '1,1' >/dev/null
   [[ "${SELECTED[*]}" == sysbench ]]
 ) || die "Повторный выбор в меню дублирует отчёт."
+(
+  choose_tests <<< '08,09' >/dev/null
+  [[ "${SELECTED[*]}" == 'yabs geocheck' ]]
+) || die "Ведущий ноль (08/09) в меню ломает выбор."
+(
+  out="$(choose_tests <<< $'99\n1' 2>&1)"
+  [[ "$out" == *'Некорректный номер: 99'* ]]
+) || die "Ошибка неверного номера в меню не отображается после перерисовки."
 
 scratch="$(mktemp -d)" || exit 1
 trap 'rm -rf -- "$scratch"' EXIT
@@ -134,6 +142,45 @@ run_test deadline 'Лимит времени' 1 'touch transient.txt; sleep 5'
 [[ "${RESULTS[0]}" == 'speed-test|FAILED|'* &&
    "${RESULTS[1]}" == 'speed-test-fallback|OK|'* &&
    "${RESULTS[2]}" == 'deadline|TIMEOUT|'* ]] || die "Неверные итоги тестов."
+(
+  T_K=""; T_FG=""
+  timeout_has_k && timeout_has_fg || exit 1
+  timeout_run 1 1 bash -c 'trap "" TERM; sleep 10'
+  rc=$?
+  (( rc == 137 ))
+) || die "timeout -k не добивает процесс, игнорирующий SIGTERM."
+(
+  OUT="$(mktemp -d "$scratch/empty-XXXXXX")" || exit 1
+  MAKE_PNG=0
+  RESULTS=()
+  REPORT_LOGS=(sysinfo.txt)
+  run_test empty-out 'Пустой вывод' 5 ':'
+  [[ "${RESULTS[0]}" == 'empty-out|FAILED|'* ]]
+) || die "Пустой вывод при коде 0 ошибочно помечен как OK."
+(
+  fake="$scratch/fakeip"
+  mkdir -p "$fake" || exit 1
+  cat > "$fake/ip" <<'SH'
+#!/bin/sh
+echo "default dev venet0 scope link"
+SH
+  chmod +x "$fake/ip" || exit 1
+  [[ "$(PATH="$fake:$PATH" default_iface)" == venet0 ]]
+) || die "default_iface неверно разобрал маршрут без via."
+(
+  fake="$scratch/fakevirt"
+  mkdir -p "$fake" || exit 1
+  cat > "$fake/systemd-detect-virt" <<'SH'
+#!/bin/sh
+echo none
+exit 1
+SH
+  chmod +x "$fake/systemd-detect-virt" || exit 1
+  OUT="$scratch/virt-out"
+  curl() { return 1; }
+  PATH="$fake:$PATH" setup_workdir >/dev/null
+  grep -qxF 'Virt     : none' "$OUT/sysinfo.txt" && ! grep -qxF '?' "$OUT/sysinfo.txt"
+) || die "sysinfo.txt испортил строку Virt при systemd-detect-virt=none."
 ipcheck_stub="$scratch/ipcheck-stub.sh"
 cat > "$ipcheck_stub" <<'SH'
 #!/bin/bash
@@ -166,7 +213,7 @@ chmod +x "$ipcheck_stub"
   REPORT_IMAGES=()
   export IPCHECK_STUB="$ipcheck_stub" IPCHECK_RC4=1
   curl() {
-    [[ "$*" == *IP.Check.Place* ]] || return 1
+    [[ "$*" == *https://ip.check.place* ]] || return 1
     cat "$IPCHECK_STUB"
   }
   export -f curl
@@ -192,7 +239,7 @@ chmod +x "$ipcheck_stub"
   REPORT_IMAGES=()
   export IPCHECK_STUB="$ipcheck_stub" IPCHECK_NO6=1
   curl() {
-    [[ "$*" == *IP.Check.Place* ]] || return 1
+    [[ "$*" == *https://ip.check.place* ]] || return 1
     cat "$IPCHECK_STUB"
   }
   export -f curl
@@ -260,9 +307,12 @@ printf 'old\rNEW\n' | sanitize_stream > "$scratch/sanitized.txt"
 grep -qF 'NEW' "$scratch/sanitized.txt" &&
   ! grep -qF 'old' "$scratch/sanitized.txt" ||
   die "Предыдущий CR-кадр остался в логе."
+printf 'old\rKEEP1\033[K\nKEEP2\033[0K\n' | sanitize_stream > "$scratch/sanitized.txt"
+grep -qxF 'KEEP1' "$scratch/sanitized.txt" && grep -qxF 'KEEP2' "$scratch/sanitized.txt" ||
+  die "Стирание до конца строки ESC[K удалило текст."
 printf '\033[41;37;1mBADGE\033[0m\n' | sanitize_stream > "$scratch/sanitized.txt"
-grep -qF $'\033[48;2;205;49;49;37;1mBADGE\033[0m' "$scratch/sanitized.txt" ||
-  die "Стандартный фон не переведён в truecolor."
+grep -qF $'\033[41;37;1mBADGE\033[0m' "$scratch/sanitized.txt" ||
+  die "Стандартный фон не сохранился для палитры темы."
 printf '%s\n' 'if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then' |
   sed 's/-t 1 \&\& //' | grep -qF 'if [[ -z "${NO_COLOR:-}" ]]; then' ||
   die "ipregion: принудительный цвет не применяется."
