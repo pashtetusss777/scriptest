@@ -11,8 +11,8 @@ import (
 const (
 	bodyFontSize   = 18.0
 	lineHeight     = 1.5
-	footerFontSize = 13.0
-	flagRadius     = 6.0
+	footerFontSize = 16.0
+	flagRadius     = 7.5
 	footerGap      = 24.0
 	padX           = 24.0
 	titleBar       = 30.0
@@ -23,8 +23,6 @@ const (
 	footerZone     = 56.0
 	minWindowWidth = 300.0
 	cornerRadius   = 10.0
-	shadowSigma    = 14.0
-	shadowOffsetY  = 10.0
 	footerBottom   = 20.0
 	maxWidth       = 4000
 	maxHeight      = 70000
@@ -46,9 +44,6 @@ type renderer struct {
 	footerX, footerBase    float64
 	promo                  []promoItem
 	promoW                 float64
-	shadowCX, shadowCY     float64
-	shadowHW, shadowHH     float64
-	shadowR                float64
 }
 
 type promoKind int
@@ -147,11 +142,6 @@ func newRenderer(t theme, rows [][]cell, cols int, scale int, version string) (*
 	}
 	r.footerX = r.winL
 	r.footerBase = float64(r.h) - footerBottom*s
-	r.shadowR = r.radius
-	r.shadowHW = (r.winR - r.winL) / 2
-	r.shadowHH = (r.winB - r.winT) / 2
-	r.shadowCX = (r.winL + r.winR) / 2
-	r.shadowCY = (r.winT+r.winB)/2 + shadowOffsetY*s
 	return r, nil
 }
 
@@ -162,7 +152,6 @@ func (r *renderer) row(y int) []byte {
 	for i := 0; i < len(buf); i += 4 {
 		buf[i], buf[i+1], buf[i+2], buf[i+3] = c.R, c.G, c.B, 255
 	}
-	r.drawShadow(buf, y)
 	r.drawWindow(buf, y)
 	r.drawText(buf, y)
 	r.drawFooter(buf, y)
@@ -200,48 +189,6 @@ func fillSpan(buf []byte, x0, x1 int, c color.RGBA) {
 func mix(a, b color.RGBA, t float64) color.RGBA {
 	m := func(x, y uint8) uint8 { return uint8(float64(x)*(1-t) + float64(y)*t + 0.5) }
 	return color.RGBA{m(a.R, b.R), m(a.G, b.G), m(a.B, b.B), 255}
-}
-
-// shadowAlpha — мягкая тень по расстоянию до скруглённого окна со сдвигом вниз.
-func (r *renderer) shadowAlpha(px, py float64) float64 {
-	qx := math.Abs(px-r.shadowCX) - (r.shadowHW - r.shadowR)
-	qy := math.Abs(py-r.shadowCY) - (r.shadowHH - r.shadowR)
-	d := math.Hypot(math.Max(qx, 0), math.Max(qy, 0)) + math.Min(math.Max(qx, qy), 0) - r.shadowR
-	if d <= 0 {
-		return 0
-	}
-	s := shadowSigma * r.scale
-	return r.t.shadowAlpha * math.Exp(-(d*d)/(2*s*s))
-}
-
-func (r *renderer) drawShadow(buf []byte, y int) {
-	fy := float64(y) + 0.5
-	reach := 3 * shadowSigma * r.scale
-	if fy < r.winT-reach || fy > r.winB+shadowOffsetY*r.scale+reach {
-		return
-	}
-	if fy >= r.winT && fy < r.winB {
-		r.shadowSpan(buf, fy, 0, int(r.winL))
-		r.shadowSpan(buf, fy, int(r.winR), r.w)
-		return
-	}
-	r.shadowSpan(buf, fy, 0, r.w)
-}
-
-func (r *renderer) shadowSpan(buf []byte, fy float64, x0, x1 int) {
-	if x0 < 0 {
-		x0 = 0
-	}
-	if x1 > r.w {
-		x1 = r.w
-	}
-	for x := x0; x < x1; x++ {
-		a := r.shadowAlpha(float64(x)+0.5, fy)
-		if a < 0.004 {
-			continue
-		}
-		blendAt(buf, x, r.t.shadow, uint32(a*255+0.5))
-	}
 }
 
 // roundSpan возвращает горизонтальный отрезок строки y внутри скруглённого прямоугольника.

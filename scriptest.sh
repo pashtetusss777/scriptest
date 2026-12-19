@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.27"
+VERSION="0.3.28"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -452,10 +452,10 @@ ensure_renderer() {
   case "$os/$arch" in
     Linux/x86_64)
       asset=scriptest-render-linux-amd64
-      hash=0e1b25ee2637338d96ecabd14b4e43c1ca735022804adcbbc03cbfadb0907f02 ;;
+      hash=889f7c34413f31132541f004e0f7f417d364ca888884faaad2db27f9a2b6fc95 ;;
     Linux/aarch64|Linux/arm64)
       asset=scriptest-render-linux-arm64
-      hash=65b49f44ac5c9cd6cbee6e8898a2eb4b6383bbf74322e7b63cb291e68fdd6e90 ;;
+      hash=40dbea7966f59f92ab0aba619b6c4ed7a84116faf8d7ef9b00627036b7b8bfe5 ;;
     *) warn "Нет рендерера для $os/$arch. Оставлю текстовые логи."; return 1 ;;
   esac
   RENDER_DIR="$(mktemp -d)" || return 1
@@ -702,11 +702,7 @@ stdbuf_ok() {
 }
 
 write_log_header() {
-  {
-    echo "================================================================"
-    echo "  $2"
-    echo "================================================================"
-  } > "$1" || die "Не удалось записать $1"
+  printf '  %s\n\n' "$2" > "$1" || die "Не удалось записать $1"
 }
 
 # run_job <id> <label> <timeout> <cmd> <log>

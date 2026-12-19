@@ -100,6 +100,7 @@ SH
   run_test stdbuf 'Сломанный stdbuf' 5 'echo STDBUF_OK_LINE'
   [[ "${RESULTS[0]}" == 'stdbuf|OK|'* ]] || exit 1
   grep -qxF STDBUF_OK_LINE "$OUT/stdbuf.txt" || exit 1
+  ! grep -qF '====' "$OUT/stdbuf.txt" || exit 1
   ! grep -qF 'ERROR: ld.so' "$OUT/stdbuf.txt" || exit 1
 ) || die "Сломанный stdbuf попал в лог теста."
 
