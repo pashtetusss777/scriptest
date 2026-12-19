@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.18"
+VERSION="0.3.19"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -1164,17 +1164,17 @@ menu() {
     local screenshots="Скриншоты и ZIP" state="ВЫКЛ"
     (( MAKE_ZIP )) || screenshots="Скриншоты (без ZIP)"
     (( MAKE_PNG )) && state="ВКЛ"
-    printf '  %b s)%b %s: [%s]\n' "$C_BOLD" "$C_RESET" "$screenshots" "$state"
+    printf '  %b 0)%b %s: [%s]\n' "$C_BOLD" "$C_RESET" "$screenshots" "$state"
     printf '  %b u)%b Утилиты (BBR, IPv6)\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b q)%b Выход\n' "${C_BOLD}" "${C_RESET}"
     echo
     printf '  %b─────────────────────────────────────────────────%b\n' "${C_DIM}" "${C_RESET}"
-    printf '  %b▸%b Номера через запятую · a — все · s — скрины · u — утилиты · q — выход: ' "${C_INFO}" "${C_RESET}"
+    printf '  %b▸%b Номера через запятую · a — все · 0 — скрины · u — утилиты · q — выход: ' "${C_INFO}" "${C_RESET}"
     local choice
     read -r choice || return 1
     case "$choice" in
       q|Q) clear_screen; info "Выход."; exit 0 ;;
-      s|S) MAKE_PNG=$((1 - MAKE_PNG)) ;;
+      0|s|S) MAKE_PNG=$((1 - MAKE_PNG)) ;;
       u|U) utilities_menu ;;
       a|A)
         if confirm_all; then

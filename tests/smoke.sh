@@ -34,12 +34,16 @@ printf 'q\n' | timeout 10 script -qec 'cat scriptest.sh | bash' /dev/null > "$sc
   OUT="$scratch/text"
   mkdir "$OUT" || exit 1
   curl() { die "Скачивание рендера при выключенных скриншотах."; }
-  choose_tests <<< $'s\na\ny' > "$scratch/toggle"
+  choose_tests <<< $'0\na\ny' > "$scratch/toggle"
   [[ $MAKE_PNG == 0 && " ${SELECTED[*]} " == *' geocheck '* ]] || exit 1
-  grep -Fq 'Скриншоты и ZIP: [ВЫКЛ]' "$scratch/toggle" || exit 1
+  grep -q '0).*Скриншоты и ZIP: \[ВЫКЛ\]' "$scratch/toggle" || exit 1
   ensure_freeze && make_zip && [[ -z "$FREEZE_DIR" ]] || exit 1
   choose_tests <<< '9' >/dev/null
   [[ $MAKE_PNG == 0 && "${SELECTED[*]}" == geocheck ]] || exit 1
+  choose_tests <<< $'0\n9' >/dev/null
+  [[ $MAKE_PNG == 1 && $MAKE_ZIP == 1 && "${SELECTED[*]}" == geocheck ]] || exit 1
+  choose_tests <<< $'s\n9' >/dev/null
+  [[ $MAKE_PNG == 0 ]] || exit 1
   choose_tests <<< $'S\n9' >/dev/null
   [[ $MAKE_PNG == 1 && $MAKE_ZIP == 1 ]]
 ) || die "Не работает переключатель скриншотов в меню."
