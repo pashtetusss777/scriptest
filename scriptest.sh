@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.24"
+VERSION="0.3.25"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -1204,10 +1204,10 @@ menu() {
     echo
     printf '  %b a)%b %sЗапустить ВСЕ тесты%s\n' \
       "${C_OK}${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
-    local screenshots="Скриншоты и ZIP" state="ВЫКЛ"
+    local screenshots="Скриншоты и ZIP" state="ВЫКЛ" state_color="$C_ERR"
     (( MAKE_ZIP )) || screenshots="Скриншоты (без ZIP)"
-    (( MAKE_PNG )) && state="ВКЛ"
-    printf '  %b 0)%b %s: [%s]\n' "$C_BOLD" "$C_RESET" "$screenshots" "$state"
+    if (( MAKE_PNG )); then state="ВКЛ"; state_color="$C_OK"; fi
+    printf '  %b 0)%b %s: [%b%s%b]\n' "$C_BOLD" "$C_RESET" "$screenshots" "$state_color" "$state" "$C_RESET"
     printf '  %b u)%b Утилиты (BBR, IPv6)\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b q)%b Выход\n' "${C_BOLD}" "${C_RESET}"
     echo

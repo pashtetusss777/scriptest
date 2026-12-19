@@ -30,6 +30,11 @@ printf 'q\n' | timeout 10 script -qec 'cat scriptest.sh | bash' /dev/null > "$sc
   die "Не удалось выйти из меню при запуске через пайп."
 [ "$(grep -c 'Доступные тесты' "$scratch/menu")" = 1 ] && grep -Fq 'Выход.' "$scratch/menu" ||
   die "Меню не приняло ввод или перерисовалось."
+printf '0\nq\n' | timeout 10 script -qec 'cat scriptest.sh | bash' /dev/null > "$scratch/toggle-menu" ||
+  die "Не удалось переключить скриншоты в меню."
+grep -qF $'\033[32mВКЛ\033[0m' "$scratch/toggle-menu" &&
+  grep -qF $'\033[31mВЫКЛ\033[0m' "$scratch/toggle-menu" ||
+  die "В меню ВКЛ должно быть зелёным, а ВЫКЛ — красным."
 (
   OUT="$scratch/text"
   mkdir "$OUT" || exit 1
