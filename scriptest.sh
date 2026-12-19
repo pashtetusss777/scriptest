@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.20"
+VERSION="0.3.21"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -892,16 +892,28 @@ wrap_ansi() {
     }'
 }
 
+# В sysinfo версия уже есть сверху. Переносим её вниз только на скриншоте.
+screenshot_text() {
+  sed '1{/^scriptest v[0-9]/d;}' "$1" || return 1
+  # Freeze 0.1.6 пишет PNG напрямую, поэтому подпись рисуем внутри окна.
+  if [[ -z "$RESVG_BIN" ]]; then
+    local accent='147;169;255' ink='153;166;186'
+    if [[ "$THEME" == light ]]; then accent='73;86;177'; ink='79;92;114'; fi
+    printf '\n\033[0;38;2;%sm>_\033[38;2;%sm scriptest v%s\033[0m\n' "$accent" "$ink" "$VERSION"
+  fi
+}
+
 render_image() (
   local input="$1" output="$2" width="${3:-}" available budget current zoom=2
-  local -a style=(--config full)
+  local background='#0d1016' accent='#93a9ff' ink='#99a6ba'
+  local -a style=(--config full --border.color '#383c46')
   if [ "$THEME" = light ]; then
+    background='#f2f4f8'; accent='#4956b1'; ink='#4f5c72'
     style=(--config base --theme monokailight --border.color '#d4d4d4' --border.width 1
       --border.radius 8 --font.size 14 --padding 20,28)
   elif [[ -z "$RESVG_BIN" ]]; then
-    # В старом resvg фильтр тени скрывает весь фон окна.
-    style=(--config base --window --margin 50,60 --padding 20,20 --border.radius 8
-      --border.width 1 --border.color '#515151')
+    # Старый конвертер оставляет поля прозрачными, а тень скрывает фон.
+    style=(--config base --window --margin 0 --padding 20,22)
   fi
   if [ "$(uname -s)" = Linux ]; then
     available="$(awk '$1 == "MemAvailable:" { print $2; exit }' /proc/meminfo 2>/dev/null)"
@@ -919,20 +931,28 @@ render_image() (
   if [[ -n "$width" ]]; then style+=(--width "$width"); zoom=1; fi
   style+=(--language ansi --font.family 'JetBrains Mono')
   export GOMAXPROCS=1
+  set -o pipefail
   if [[ -z "$RESVG_BIN" ]]; then
     # Системный rsvg-convert не видит встроенный шрифт Freeze.
-    set -o pipefail
-    wrap_ansi < "$input" | timeout_run 5 "${RENDER_TIMEOUT:-60}" env PATH=/dev/null "$FREEZE_BIN" - --output "$output" "${style[@]}"
+    screenshot_text "$input" | wrap_ansi |
+      timeout_run 5 "${RENDER_TIMEOUT:-60}" env PATH=/dev/null "$FREEZE_BIN" - --output "$output" "${style[@]}"
     return $?
   fi
   local svg="$FREEZE_DIR/${output##*/}.svg" font="$FREEZE_DIR/mono.ttf"
-  timeout_run 5 "${RENDER_TIMEOUT:-60}" "$FREEZE_BIN" - --output "$svg" --wrap 120 "${style[@]}" < "$input" >/dev/null || return $?
+  screenshot_text "$input" |
+    timeout_run 5 "${RENDER_TIMEOUT:-60}" "$FREEZE_BIN" - --output "$svg" --margin 34,40,52,40 --wrap 120 "${style[@]}" >/dev/null || return $?
   # resvg не читает @font-face. Берём JetBrains Mono прямо из SVG от Freeze.
   if [[ ! -s "$font" ]]; then
     LC_ALL=C sed -n 's/.*;base64,\([^)]*\)).*/\1/p' "$svg" | base64 -d > "$font" || return 1
     [[ -s "$font" ]] || return 1
   fi
-  timeout_run 5 "${RENDER_TIMEOUT:-60}" "$RESVG_BIN" --quiet --skip-system-fonts --use-font-file "$font" --zoom "$zoom" "$svg" "$output"
+  # Координаты от нижнего края: подпись остаётся под окном при любой высоте лога.
+  local footer
+  printf -v footer '<text x="40" y="100%%" transform="translate(0,-22)" font-family="JetBrains Mono" font-size="12" fill="%s"><tspan fill="%s">>_</tspan> scriptest v%s</text>' \
+    "$ink" "$accent" "$VERSION"
+  sed -i "\$s|</svg>\$|$footer</svg>|" "$svg" || return 1
+  timeout_run 5 "${RENDER_TIMEOUT:-60}" "$RESVG_BIN" --quiet --background "$background" \
+    --skip-system-fonts --use-font-file "$font" --zoom "$zoom" "$svg" "$output"
 )
 
 render_pngs() {

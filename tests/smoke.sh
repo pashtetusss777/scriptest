@@ -53,7 +53,7 @@ OUT="$scratch/отчёт с пробелами"
 mkdir -p "$OUT" || exit 1
 OUT_CREATED=1
 SYSINFO_FILE="$OUT/sysinfo.txt"
-printf 'OS       : Linux\n' > "$SYSINFO_FILE"
+printf 'scriptest v%s\nOS       : Linux\n' "$VERSION" > "$SYSINFO_FILE"
 REPORT_LOGS=(sysinfo.txt)
 
 # Тест допишет последнюю строку, только если первая уже появилась в терминале.
@@ -188,6 +188,18 @@ setup_privileges
 export FREEZE_FAIL_FIRST=1
 render_pngs sysinfo.txt
 [ -s "$OUT/sysinfo.png" ] || die "Ретрай не спас первую попытку freeze."
+grep -qxF "scriptest v$VERSION" "$SYSINFO_FILE" || die "Рендер изменил исходный лог."
+if [[ -n "$RESVG_BIN" ]]; then
+  grep -qF "</tspan> scriptest v$VERSION</text></svg>" "$FREEZE_DIR/sysinfo.png.svg" &&
+    [[ $(grep -oF "scriptest v$VERSION" "$FREEZE_DIR/sysinfo.png.svg" | wc -l) == 1 ]] ||
+    die "Подпись версии отсутствует или дублируется."
+fi
+(
+  RESVG_BIN=""
+  screenshot_text "$SYSINFO_FILE" > "$scratch/legacy.txt" || exit 1
+  [[ $(head -1 "$scratch/legacy.txt") == 'OS       : Linux' &&
+     $(tail -1 "$scratch/legacy.txt") == *"scriptest v$VERSION"* ]]
+) || die "Подпись резервного рендера не внизу."
 printf 'OS       : Other\n' > "$OUT/font-probe.txt"
 render_pngs font-probe.txt
 [ -s "$OUT/font-probe.png" ] && ! cmp -s "$OUT/sysinfo.png" "$OUT/font-probe.png" ||
