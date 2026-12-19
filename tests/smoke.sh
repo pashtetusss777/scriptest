@@ -12,10 +12,14 @@ source ./scriptest.sh
   select_tests
   [[ "${SELECTED[*]}" == geocheck ]]
 ) || die "GeoCheck должен запускаться только по выбору."
+(
+  choose_tests <<< '1,1' >/dev/null
+  [[ "${SELECTED[*]}" == sysbench ]]
+) || die "Повторный выбор в меню дублирует отчёт."
 
 scratch="$(mktemp -d)" || exit 1
 trap 'rm -rf -- "$scratch"' EXIT
-export TMPDIR="$scratch"
+export TMPDIR="$scratch" SMOKE_DIR="$scratch"
 # Без этих утилит падения будут в середине с несоответствующими сообщениями.
 command -v script setsid unzip zip od timeout >/dev/null ||
   die "В системе нет нужных утилит: script, setsid, unzip, zip, od, timeout."
@@ -39,7 +43,7 @@ source ./scriptest.sh
 OUT="$TMPDIR/отчёт с пробелами"
 SYSINFO_FILE="$OUT/sysinfo.txt"
 # В шапке лога заявлен лимит 30 секунд, но его фактическое прерывание проверяется выше.
-run_speed interrupt interrupt 30 'trap "" INT TERM; echo $$ > "$TMPDIR/ready"; exec sleep 30' 'touch "$TMPDIR/fallback"'
+run_speed interrupt interrupt 30 'trap "" INT TERM; echo $$ > "$SMOKE_DIR/ready"; exec sleep 30' 'touch "$SMOKE_DIR/fallback"'
 RESULTS=()
 REPORT_LOGS=(sysinfo.txt)
 SH
@@ -58,7 +62,7 @@ fi
 # Логи прерванного теста больше не нужны: полный прогон дальше проходит без них.
 rm -f -- "$OUT"/interrupt*.txt
 
-run_speed speed-test 'Тест скорости' 5 'false | cat' 'printf "\033[?25l\033[38;2;10;20;30mTRUE\033[0m \033[48;2;40;40;80mBG\033[0m \033[38;5;208mORANGE\033[0m \033[32mGREEN\033[0m\n"'
+run_speed speed-test 'Тест скорости' 5 'false | cat' 'touch "$TMPDIR/bench-probe" && printf "\033[?25l\033[38;2;10;20;30mTRUE\033[0m \033[48;2;40;40;80mBG\033[0m \033[38;5;208mORANGE\033[0m \033[32mGREEN\033[0m\n"'
 run_test deadline 'Лимит времени' 1 'touch transient.txt; sleep 5'
 [[ "${RESULTS[0]}" == 'speed-test|FAILED|'* &&
    "${RESULTS[1]}" == 'speed-test-fallback|OK|'* &&
@@ -95,23 +99,30 @@ printf '%s\n' 'if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then' |
   sed 's/-t 1 \&\& //' | grep -qF 'if [[ -z "${NO_COLOR:-}" ]]; then' ||
   die "ipregion: принудительный цвет не применяется."
 if compgen -G "$OUT/.bench-*" >/dev/null; then die "Временные файлы теста не удалены."; fi
+[ ! -e "$scratch/bench-probe" ] || die "Тест оставил временный файл вне своей папки."
 
-ensure_freeze
+long="$(printf '%119s' '')"$'\033[32mЯZ\033[0m'
+[[ "$(wrap_ansi <<< "$long")" == "${long%Z*}"$'\nZ\033[0m' ]] || die "Перенос испортил UTF-8 или ANSI."
+ensure_freeze && [[ -x "$FREEZE_BIN" ]] || die "Не удалось запустить настоящий Freeze."
+if [[ -n "${GITHUB_ACTIONS:-}" && ! -x "$RESVG_BIN" ]]; then die "CI не проверил resvg."; fi
+(
+  cp "$FREEZE_DIR/AAA.png" "$scratch/same.png" || exit 1
+  render_image() { cp "$scratch/same.png" "$2"; }
+  ! check_renderer
+) || die "Одинаковые PNG без текста прошли проверку."
 export REAL_FREEZE="$FREEZE_BIN"
 export FREEZE_COUNT="$scratch/freeze-count"
 FREEZE_BIN="$scratch/freeze"
 cat > "$FREEZE_BIN" <<'SH'
-#!/usr/bin/env bash
-n="$(cat "$FREEZE_COUNT" 2>/dev/null || true)"
+#!/bin/bash
+n=0
+if [ -f "$FREEZE_COUNT" ]; then read -r n < "$FREEZE_COUNT"; fi
 n=$(( ${n:-0} + 1 )); echo "$n" > "$FREEZE_COUNT"
 if [ -n "${FREEZE_FAIL_FIRST:-}" ] && [ "$n" -le "$FREEZE_FAIL_FIRST" ]; then exit 1; fi
-[[ -n "${FREEZE_FAIL_FILE:-}" && "$3" == *"$FREEZE_FAIL_FILE" ]] && exit 1
+[[ -n "${FREEZE_FAIL_FILE:-}" && "$3" == *"$FREEZE_FAIL_FILE"* ]] && exit 1
 exec "$REAL_FREEZE" "$@"
 SH
 chmod +x "$FREEZE_BIN"
-[[ "$MAKE_PNG" -eq 1 && -n "$FREEZE_BIN" && -x "$FREEZE_BIN" ]] ||
-  die "freeze не скачался или не запустился - PNG-проверки пройдут вакантно."
-MONO_FONT="$(resolve_font)"
 export RENDER_TIMEOUT=10
 detect_pkg
 setup_privileges
@@ -119,7 +130,12 @@ setup_privileges
 export FREEZE_FAIL_FIRST=1
 render_pngs sysinfo.txt
 [ -s "$OUT/sysinfo.png" ] || die "Ретрай не спас первую попытку freeze."
-rm -f -- "$OUT/sysinfo.png"
+printf 'OS       : Other\n' > "$OUT/font-probe.txt"
+render_pngs font-probe.txt
+[ -s "$OUT/font-probe.png" ] && ! cmp -s "$OUT/sysinfo.png" "$OUT/font-probe.png" ||
+  die "Freeze не нарисовал текст: PNG с разным текстом совпадают."
+mv -- "$OUT/sysinfo.png" "$scratch/sysinfo.png" || exit 1
+rm -f -- "$OUT/font-probe.txt" "$OUT/font-probe.png"
 # Стабильная неудача: битый PNG не должен попасть в отчёт, исходник - остаться.
 export FREEZE_FAIL_FILE=sysinfo.png FREEZE_NO_REDOWNLOAD=1
 render_pngs sysinfo.txt
@@ -148,12 +164,42 @@ done
 make_summary
 grep -Fq 'speed-test-fallback.png' "$OUT/summary.md" || die "Скриншот отсутствует в сводке."
 echo previous > "$scratch/report.zip"
-make_zip || exit 1
+if make_zip; then die "Неполный ZIP вернул успех."; fi
 [ "$(cat "$scratch/report.zip")" = previous ] || die "Старый архив изменён."
 [ -e "$OUT" ] || die "При неполном отчёте исходники не должны удаляться."
 [ "$(unzip -Z1 "$scratch/report-2.zip" | sort)" = "$(printf '%s\n' speed-test.png speed-test-fallback.png deadline.png | sort)" ] ||
   die "Архив содержит неверный набор файлов."
 unzip -tq "$scratch/report-2.zip" || exit 1
+(
+  OUT="$(mktemp -d "$scratch/mismatch-XXXXXX")" || exit 1
+  cp "$scratch/sysinfo.png" "$OUT/wrong.png" || exit 1
+  echo log > "$OUT/sample.txt"
+  REPORT_IMAGES=(wrong.png)
+  REPORT_LOGS=(sample.txt)
+  ! make_zip && [[ -s "$OUT/sample.txt" ]]
+) || die "ZIP с другим именем PNG привёл к удалению лога."
+mv -- "$scratch/sysinfo.png" "$OUT/sysinfo.png" || exit 1
+REPORT_IMAGES+=(sysinfo.png)
+mkdir "$scratch/report-4.zip" || exit 1
+ln -s report-4.zip "$scratch/report-5.zip" || exit 1
+make_zip && [ -f "$scratch/report-6.zip" ] && [ ! -e "$OUT" ] &&
+  [ ! -e "$scratch/report-4.zip/.images.zip" ] ||
+  die "После полного ZIP осталась рабочая папка."
+freeze_dir="$FREEZE_DIR"
+cleanup_freeze
+[[ -z "$freeze_dir" || ! -e "$freeze_dir" ]] || die "Временная папка Freeze осталась."
+
+(
+  install_deps() { :; }
+  setup_workdir() { :; }
+  ensure_freeze() { :; }
+  render_pngs() { :; }
+  run_test_by_id() { :; }
+  make_summary() { :; }
+  make_zip() { return 1; }
+  main --only sysbench
+)
+[[ $? == 1 ]] || die "Ошибка сборки ZIP потерялась при выходе."
 
 SUDO="" # Следующие проверки используют функции-заглушки вместо системных команд.
 BBR_CONF="$scratch/bbr.conf"

@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.16"
+VERSION="0.3.17"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -91,9 +91,9 @@ ONLY=""                # список id через запятую
 SKIP=""                # список id через запятую
 OUT=""                 # рабочая папка (задаётся позже)
 OUT_CREATED=0
-MONO_FONT=""
 FREEZE_BIN=""
 FREEZE_DIR=""
+RESVG_BIN=""
 declare -a REPORT_LOGS=() REPORT_IMAGES=()
 
 # ----------------------------------------------------------------------------
@@ -429,73 +429,64 @@ install_deps() {
 }
 
 # ----------------------------------------------------------------------------
-# freeze: скачивание бинарника
+# Временные файлы Freeze и resvg
 # ----------------------------------------------------------------------------
-ensure_freeze() {
-  [ "$MAKE_PNG" -eq 1 ] || return 0
-  if command -v freeze >/dev/null 2>&1; then
-    FREEZE_BIN="$(command -v freeze)"
-  else
-    local os arch url bin_dir
-    os="$(uname -s)"; arch="$(uname -m)"
-    case "$os" in
-      Linux)  os="Linux" ;;
-      Darwin) os="Darwin" ;;
-      *) warn "freeze не поддерживает $os — PNG не будут сгенерированы."; MAKE_PNG=0; return 0 ;;
-    esac
-    case "$arch" in
-      x86_64)          arch="x86_64" ;;
-      aarch64|arm64)   arch="arm64" ;;
-      armv7*|armv8*)   arch="arm" ;;
-      *) warn "freeze недоступен для $arch — PNG не будут сгенерированы."; MAKE_PNG=0; return 0 ;;
-    esac
-
-    info "Скачиваю freeze ($os/$arch)..."
-    url="https://github.com/charmbracelet/freeze/releases/download/v0.2.2/freeze_0.2.2_${os}_${arch}.tar.gz"
-    FREEZE_DIR="$(mktemp -d)" || { warn "Нет временной папки для freeze."; MAKE_PNG=0; return 0; }
-    bin_dir="${url##*/}"
-    bin_dir="${bin_dir%.tar.gz}"
-    local tarball sum want
-    tarball="${url##*/}"
-    want="$(curl -fsSL --max-time 60 "${url%$tarball}checksums.txt" 2>/dev/null |
-            awk -v n="$tarball" '$NF == n {print $1}')"
-    for attempt in 1 2; do
-      curl -fsSL --max-time 120 "$url" -o "$FREEZE_DIR/freeze.tar.gz" ||
-        { warn "Ошибка скачивания freeze."; MAKE_PNG=0; return 0; }
-      # CDN иногда отдаёт битый архив: на CI он ловился как SIGSEGV в рантайме Go.
-      if [ -z "$want" ]; then break; fi
-      sum="$(sha256sum "$FREEZE_DIR/freeze.tar.gz" 2>/dev/null | cut -d' ' -f1)"
-      [ "$sum" = "$want" ] && break
-      warn "Контрольная сумма freeze не сошлась, качаю ещё раз."
-      rm -f "$FREEZE_DIR/freeze.tar.gz"
-    done
-    if [ -n "$want" ] && [ "$sum" != "$want" ]; then
-      warn "Битый freeze с CDN - PNG не будут сгенерированы."
-      MAKE_PNG=0; return 0
-    fi
-    tar -xzf "$FREEZE_DIR/freeze.tar.gz" -C "$FREEZE_DIR" "$bin_dir/freeze" ||
-      { warn "Ошибка распаковки freeze."; MAKE_PNG=0; return 0; }
-    FREEZE_BIN="$FREEZE_DIR/$bin_dir/freeze"
-  fi
-  if ! "$FREEZE_BIN" --version >/dev/null; then
-    warn "freeze не запускается на этой системе — скриншоты не будут сгенерированы."
-    MAKE_PNG=0; return 0
-  fi
-  ok "freeze: $FREEZE_BIN"
+cleanup_freeze() {
+  [ -z "$FREEZE_DIR" ] || rm -rf -- "$FREEZE_DIR"
+  FREEZE_DIR=""
+  FREEZE_BIN=""
+  RESVG_BIN=""
 }
 
-# ----------------------------------------------------------------------------
-# Шрифт: используем уже установленный моноширинный, без скачивания
-# ----------------------------------------------------------------------------
-resolve_font() {
-  local f
-  for f in "DejaVu Sans Mono" "Liberation Mono" "Noto Sans Mono" "Consolas"; do
-    if command -v fc-list >/dev/null 2>&1 && fc-list 2>/dev/null | grep -qi "$f"; then
-      printf '%s\n' "$f"
-      return 0
-    fi
-  done
-  printf 'monospace\n'
+fetch_renderer() {
+  local url="$1" member="$2" hash="$3" archive="$FREEZE_DIR/tool.tar.gz"
+  curl -fsSL --retry 1 --max-time 120 "$url" -o "$archive" || return 1
+  local digest
+  digest="$(sha256sum < "$archive")" || return 1
+  [[ "${digest%% *}" == "$hash" ]] || { warn "Не совпала контрольная сумма ${url##*/}."; return 1; }
+  tar -xzf "$archive" -C "$FREEZE_DIR" "$member"
+}
+
+ensure_freeze() {
+  (( MAKE_PNG )) || return 0
+  local os arch native version=0.2.2 hash fallback resvg_hash="" package
+  os="$(uname -s)"; arch="$(uname -m)"; native="$arch"
+  case "$os/$arch" in
+    Linux/x86_64)
+      resvg_hash=e2a3e1fd663fe4d1bb9569b8080dd86115194a47cdf3462c98bdcb2f1c453bb8
+      hash=012fdbdd16c0c19570f9052aac34d16d93d7d0d3b565b05374cc59492f53539b
+      fallback=1146f8b0881ded798f7291f21910867adc9f7e8ae7b14243d74c5c05d0b8427f ;;
+    Linux/aarch64|Linux/arm64)
+      arch=arm64; native=aarch64
+      resvg_hash=1446361095f6adec060b7fdab67aa41c3fc223d370fb99e3974d117c5dbe24cd
+      hash=ba1164c2e6d573af32df13ddc5868f7cdfc8b9992f26f53695787ca5f4274023
+      fallback=ee0858453cfb51accdb7fd2fd0ef4c30350b4b566d662cc10506b455517031d7 ;;
+    Linux/armv[78]*) arch=arm; fallback=7062295f3c4f9aeb158674769ed2524a0c6a87ff5dec052d63cc0178df0cccb1 ;;
+    Darwin/arm64) fallback=713935930872c6004f7b9690fbaa102bdc63e9743aed65a88aba928f494c76bd ;;
+    Darwin/x86_64) fallback=d733eac1b1a1f2eeff760b2dc0c3bc80d4f98bef1ed2521549e50fde64a018a4 ;;
+    *) warn "Нет сборки Freeze для $os/$arch."; return 1 ;;
+  esac
+  FREEZE_DIR="$(mktemp -d)" || return 1
+  info "Готовлю скриншоты ($os/$arch)..."
+  # Встроенный PNG-конвертер Freeze 0.2.2 падает на Linux (charmbracelet/freeze#203).
+  # На musl и старой glibc бинарник resvg не запускается, там используем Freeze 0.1.6.
+  if [[ -n "$resvg_hash" ]] &&
+     fetch_renderer "https://github.com/linebender/resvg/releases/download/v0.51.0/resvg-linux-$native.tar.gz" resvg "$resvg_hash" &&
+     "$FREEZE_DIR/resvg" --version >/dev/null 2>&1; then
+    RESVG_BIN="$FREEZE_DIR/resvg"
+  else
+    version=0.1.6
+    hash="$fallback"
+  fi
+  package="freeze_${version}_${os}_${arch}"
+  fetch_renderer "https://github.com/charmbracelet/freeze/releases/download/v$version/$package.tar.gz" "$package/freeze" "$hash" || return 1
+  FREEZE_BIN="$FREEZE_DIR/$package/freeze"
+  if ! check_renderer; then
+    cleanup_freeze
+    warn "Не удалось отрисовать контрольный текст. Оставлю текстовые логи."
+    return 1
+  fi
+  ok "Freeze $version, JetBrains Mono"
 }
 
 # ----------------------------------------------------------------------------
@@ -737,7 +728,7 @@ run_test() {
     # Запускаем сам бинарник: фон с функцией-обёрткой сломал бы группу раннера.
     local -a timeout_cmd=(timeout "$tmo")
     if timeout_has_k; then timeout_cmd=(timeout -k 15 --foreground "$tmo"); fi
-    "${timeout_cmd[@]}" bash -o pipefail -c "$cmd" </dev/null > raw 2>&1 &
+    TMPDIR="$work" "${timeout_cmd[@]}" bash -o pipefail -c "$cmd" </dev/null > raw 2>&1 &
     runner=$!
     wait "$runner"; rc=$?
     runner=''
@@ -858,9 +849,52 @@ select_tests() {
 # ----------------------------------------------------------------------------
 # Скриншоты
 # ----------------------------------------------------------------------------
+valid_png() {
+  [[ -s "$1" && "$(od -An -tx1 -N8 "$1" | tr -d ' \n')" == 89504e470d0a1a0a &&
+     "$(tail -c 12 "$1" | od -An -tx1 | tr -d ' \n')" == 0000000049454e44ae426082 ]]
+}
+
+check_renderer() {
+  # Без шрифта конвертер может вернуть успех и две одинаковые рамки без текста.
+  local probe
+  for probe in AAA WWW; do
+    printf '%s\n' "$probe" > "$FREEZE_DIR/probe.txt" || return 1
+    render_image "$FREEZE_DIR/probe.txt" "$FREEZE_DIR/$probe.png" 400 >/dev/null || return 1
+    valid_png "$FREEZE_DIR/$probe.png" || return 1
+  done
+  local a b
+  a="$(sha256sum < "$FREEZE_DIR/AAA.png")" && b="$(sha256sum < "$FREEZE_DIR/WWW.png")" && [[ "$a" != "$b" ]]
+}
+
+# У Freeze 0.1.6 нет --wrap. При переносе не разрываем коды цвета и символы UTF-8.
+wrap_ansi() {
+  LC_ALL=C awk '
+    {
+      gsub(/\t/, "    ")
+      if (length <= 120) { print; next }
+      start = 1; col = 0
+      for (i = 1; i <= length; i++) {
+        c = substr($0, i, 1)
+        if (c == "\033" && match(substr($0, i), /^\033\[[0-9;]*m/)) { i += RLENGTH - 1; continue }
+        if (c ~ /[\200-\277]/) continue
+        if (col == 120) { print substr($0, start, i - start); start = i; col = 0 }
+        col++
+      }
+      print substr($0, start)
+    }'
+}
+
 render_image() (
-  local input="$1" output="$2" available budget current
-  shift 2
+  local input="$1" output="$2" width="${3:-}" available budget current zoom=2
+  local -a style=(--config full)
+  if [ "$THEME" = light ]; then
+    style=(--config base --theme monokailight --border.color '#d4d4d4' --border.width 1
+      --border.radius 8 --font.size 14 --padding 20,28)
+  elif [[ -z "$RESVG_BIN" ]]; then
+    # В старом resvg фильтр тени скрывает весь фон окна.
+    style=(--config base --window --margin 50,60 --padding 20,20 --border.radius 8
+      --border.width 1 --border.color '#515151')
+  fi
   if [ "$(uname -s)" = Linux ]; then
     available="$(awk '$1 == "MemAvailable:" { print $2; exit }' /proc/meminfo 2>/dev/null)"
     if [[ ! "$available" =~ ^[0-9]+$ ]] || (( available < 131072 )); then
@@ -872,13 +906,25 @@ render_image() (
     current="$(ulimit -Sd)"
     if [[ "$current" =~ ^[0-9]+$ ]] && (( current < budget )); then budget="$current"; fi
     ulimit -d "$budget" || return 75
-    # Freeze 0.2.2 растягивает PNG в 4 раза, если обе стороны автоматические.
-    if (( budget < 2097152 )); then set -- "$@" --width 1280; fi
+    if (( budget < 2097152 )); then width="${width:-1280}"; fi
   fi
-  # --language ansi: freeze рисует текст с сохранением ANSI-цветов из лога.
-  # GOMAXPROCS=1: у freeze 0.2.2 на многоядерных машинах изредка случается
-  # SIGSEGV в рантайме Go — рендеру параллелизм всё равно не нужен.
-  GOMAXPROCS=1 timeout_run 5 "${RENDER_TIMEOUT:-60}" "$FREEZE_BIN" - --output "$output" --language ansi --wrap 120 --font.family "$MONO_FONT" "$@" < "$input"
+  if [[ -n "$width" ]]; then style+=(--width "$width"); zoom=1; fi
+  style+=(--language ansi --font.family 'JetBrains Mono')
+  export GOMAXPROCS=1
+  if [[ -z "$RESVG_BIN" ]]; then
+    # Системный rsvg-convert не видит встроенный шрифт Freeze.
+    set -o pipefail
+    wrap_ansi < "$input" | timeout_run 5 "${RENDER_TIMEOUT:-60}" env PATH=/dev/null "$FREEZE_BIN" - --output "$output" "${style[@]}"
+    return $?
+  fi
+  local svg="$FREEZE_DIR/${output##*/}.svg" font="$FREEZE_DIR/mono.ttf"
+  timeout_run 5 "${RENDER_TIMEOUT:-60}" "$FREEZE_BIN" - --output "$svg" --wrap 120 "${style[@]}" < "$input" >/dev/null || return $?
+  # resvg не читает @font-face. Берём JetBrains Mono прямо из SVG от Freeze.
+  if [[ ! -s "$font" ]]; then
+    LC_ALL=C sed -n 's/.*;base64,\([^)]*\)).*/\1/p' "$svg" | base64 -d > "$font" || return 1
+    [[ -s "$font" ]] || return 1
+  fi
+  timeout_run 5 "${RENDER_TIMEOUT:-60}" "$RESVG_BIN" --quiet --skip-system-fonts --use-font-file "$font" --zoom "$zoom" "$svg" "$output"
 )
 
 render_pngs() {
@@ -886,11 +932,6 @@ render_pngs() {
   [ -n "$FREEZE_BIN" ] && [ -x "$FREEZE_BIN" ] || { warn "freeze недоступен — пропускаю PNG."; return 0; }
 
   local name f image message attempt rc ok_png
-  local -a style=(--config full)
-  if [ "$THEME" = light ]; then
-    style=(--config base --theme monokailight --border.color '#d4d4d4' --border.width 1
-      --border.radius 8 --font.size 14 --padding 20,28)
-  fi
   for name in "$@"; do
     f="$OUT/$name"
     [ -s "$f" ] || continue
@@ -899,8 +940,8 @@ render_pngs() {
     ok_png=0
     for attempt in 1 2 3 4 5 6; do
       rc=0
-      message="$(render_image "$f" "$image" "${style[@]}" 2>&1)" || rc=$?
-      if (( rc == 0 )) && [ -s "$image" ]; then
+      message="$(render_image "$f" "$image" 2>&1)" || rc=$?
+      if (( rc == 0 )) && valid_png "$image"; then
         ok_png=1
         break
       fi
@@ -916,9 +957,8 @@ render_pngs() {
       if (( attempt == 3 )); then
         [ -n "$FREEZE_DIR" ] && [ -z "${FREEZE_NO_REDOWNLOAD:-}" ] || break
         warn "freeze стабильно падает - перекачиваю бинарник."
-        rm -rf -- "$FREEZE_DIR"
-        FREEZE_DIR=""; FREEZE_BIN=""
-        ensure_freeze
+        cleanup_freeze
+        ensure_freeze || break
         [ "$MAKE_PNG" -eq 1 ] && [ -x "$FREEZE_BIN" ] || break
       elif (( attempt < 6 )); then
         sleep 1
@@ -966,33 +1006,42 @@ make_summary() {
 }
 
 make_zip() {
-  if (( ! MAKE_ZIP || ${#REPORT_IMAGES[@]} == 0 )); then
+  if (( ! MAKE_ZIP || ! MAKE_PNG )); then
     info "Без архива. Файлы отчёта: $OUT"
     return 0
   fi
-  local dir="${OUT%/*}" archive="$OUT/.images.zip" name=report.zip n=1 file
+  if (( ${#REPORT_IMAGES[@]} == 0 )); then
+    warn "Нет PNG для архива. Исходники оставлены в $OUT."
+    return 1
+  fi
+  local dir="${OUT%/*}" archive="$OUT/.images.zip" name=report.zip n=1 file entries expected
   # Сначала проверяем ZIP, затем публикуем без перезаписи даже при параллельных запусках.
-  # Без -T: у busybox-ln его нет, а без -f обычный ln и так не перезапишет цель.
-  ( cd -- "$OUT" && zip -q -T "$archive" "${REPORT_IMAGES[@]}" ) ||
+  ( cd -- "$OUT" && zip -q -T "$archive" "${REPORT_IMAGES[@]}" ) &&
+    entries="$(unzip -Z1 "$archive")" &&
+    [[ "$entries" == "$(printf '%s\n' "${REPORT_IMAGES[@]}")" ]] ||
     { warn "Не удалось собрать и проверить ZIP. Отчёт остался в $OUT."; return 1; }
-  while ! ln "$archive" "$dir/$name" 2>/dev/null; do
+  # -T не позволяет ln положить .images.zip внутрь каталога report.zip.
+  while ! ln -T "$archive" "$dir/$name" 2>/dev/null; do
     if [[ ! -e "$dir/$name" && ! -L "$dir/$name" ]]; then
       warn "Не удалось сохранить $dir/$name. Архив: $archive"; return 1
     fi
     n=$((n+1)); name="report-$n.zip"
   done
-  rm -f -- "$archive"
+  [[ -f "$dir/$name" && ! -L "$dir/$name" && "$archive" -ef "$dir/$name" ]] || return 1
+  rm -f -- "$archive" || return 1
   archive="$dir/$name"
   ok "Архив: $archive"
   info "Скачай с компьютера (замени SERVER на адрес, по которому подключаешься по SSH):"
   printf '  scp %q .\n' "$(id -un)@SERVER:$archive"
-  if (( ${#REPORT_IMAGES[@]} == ${#REPORT_LOGS[@]} )); then
+  if expected="$(printf '%s\n' "${REPORT_LOGS[@]/%.txt/.png}" | sort)" &&
+     [[ "$(printf '%s\n' "$entries" | sort)" == "$expected" ]]; then
     for file in summary.md "${REPORT_LOGS[@]}" "${REPORT_IMAGES[@]}"; do
       rm -f -- "$OUT/$file" || return 1
     done
     if (( OUT_CREATED )); then rmdir -- "$OUT" || warn "В $OUT остались файлы."; fi
   else
     warn "Не все PNG созданы. Исходники оставлены в $OUT."
+    return 1
   fi
 }
 
@@ -1167,7 +1216,8 @@ choose_tests() {
   local -a valid=()
   local id
   for id in ${SELECTED[@]+"${SELECTED[@]}"}; do
-    if test_field "$id" tmo >/dev/null; then valid+=("$id")
+    if test_field "$id" tmo >/dev/null; then
+      [[ " ${valid[*]:-} " == *" $id "* ]] || valid+=("$id")
     else warn "Неизвестный тест: $id"
     fi
   done
@@ -1188,7 +1238,7 @@ main() {
   export DEBIAN_FRONTEND=noninteractive
   setup_privileges
 
-  local interactive=0
+  local interactive=0 report_status
   if [ -z "$ONLY" ]; then
     interactive=1
     # При curl | bash stdin содержит код. Все интерактивные вопросы читаем из терминала.
@@ -1206,18 +1256,16 @@ main() {
     ASK_BBR=0   # BBR спрашиваем один раз за сессию, а не перед каждым кругом
   fi
   detect_pkg
-  MONO_FONT="$(resolve_font)"
-  info "Шрифт для скриншотов: $MONO_FONT"
   install_deps
   umask 077
-  trap 'spinner_stop; [ -z "$FREEZE_DIR" ] || rm -rf -- "$FREEZE_DIR"' EXIT
-  ensure_freeze
+  trap 'spinner_stop; cleanup_freeze' EXIT
 
   while true; do
     RESULTS=()
     TESTS_ELAPSED=0
     REPORT_IMAGES=()
     setup_workdir
+    ensure_freeze || warn "Не удалось подготовить Freeze. Сохраню текстовые логи."
     render_pngs sysinfo.txt
 
     info "Тестов к запуску: ${#SELECTED[@]} (${SELECTED[*]})"
@@ -1230,13 +1278,16 @@ main() {
     done
 
     make_summary
-    make_zip
+    report_status=0
+    make_zip || report_status=$?
+    cleanup_freeze
 
     # Отчёт готов и архив собран: с терминалом возвращаемся в меню,
     # без терминала (CI, пайп) завершаемся.
-    (( interactive )) || break
+    (( interactive )) || return "$report_status"
     printf '\n  %bEnter - вернуться в меню, Ctrl+C - выход%b\n\n' "${C_DIM}" "${C_RESET}"
     read -r _ || break
+    if (( OUT_CREATED )); then OUT=""; fi
     choose_tests
   done
 }
