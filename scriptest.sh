@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.30"
+VERSION="0.4.0"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -50,6 +50,10 @@ show_live() {
     # Читаем с текущей позиции в обычном файле. После выхода теста дочитываем
     # хвост, даже если его потомок всё ещё держит stdout открытым.
     kill -0 "$pid" 2>/dev/null || done=1
+    # Старые timeout без -k не добивают процесс, который игнорирует TERM.
+    if (( ! done && SECONDS - start > $3 + 15 )); then
+      kill -KILL -- "-$pid" 2>/dev/null || true
+    fi
     batch=""
     while IFS= read -r line; do
       batch+="$pending$line"$'\n'
@@ -85,6 +89,8 @@ show_live() {
 THEME="dark"           # dark | light
 MAKE_PNG=1
 MAKE_ZIP=1
+STRICT=0
+QUICK_TESTS="sysbench,steal,ram,net-quality"
 ASK_BBR=0
 TEST_NO=0
 TEST_TOTAL=0
@@ -109,6 +115,9 @@ TESTS=(
   "speed-world|bench.sh — скорость к зарубежным провайдерам|1500"
   "yabs|YABS — диск, сеть iperf3, GeekBench|1800"
   "geocheck|GeoCheck — геолокация IP|300"
+  "steal|CPU Steal — время ожидания процессора у гипервизора|15"
+  "ram|RAM — чтение и запись памяти|30"
+  "net-quality|Network Quality — задержка, джиттер и потери|45"
 )
 
 # test_field <id> title|tmo — достать поле теста из TESTS
@@ -138,6 +147,7 @@ scriptest v$VERSION — мульти-тест VPS / VDS / Dedicated
 
 Опции:
   -a, --all              запустить все тесты (в терминале спросит про BBR)
+  -f, --quick            быстрая проверка: $QUICK_TESTS
   -o, --only <ids>       только выбранные тесты (через запятую), например: --only sysbench,yabs
   -s, --skip <ids>       пропустить указанные тесты
   -l, --list             показать список тестов и выйти
@@ -145,6 +155,8 @@ scriptest v$VERSION — мульти-тест VPS / VDS / Dedicated
       --no-png           не генерировать скриншоты
       --no-zip           не собирать zip-архив
       --workdir <dir>    рабочая папка для результатов
+      --strict           код 1 при ошибке, неполном или пропущенном тесте
+      --banner           показать баннер и выйти
   -h, --help             эта справка
   -v, --version          версия
 EOF
@@ -158,6 +170,9 @@ parse_flags() {
   while [ $# -gt 0 ]; do
     case "$1" in
       -a|--all)     ONLY="__all__"; shift ;;
+      -f|--quick)   ONLY="$QUICK_TESTS"; shift ;;
+      --strict)     STRICT=1; shift ;;
+      --banner)     print_banner; exit 0 ;;
       -o|--only)    need_arg "$@"; ONLY="$2"; shift 2 ;;
       -s|--skip)    need_arg "$@"; SKIP="$2"; shift 2 ;;
       -l|--list)    list_tests; exit 0 ;;
@@ -240,7 +255,8 @@ set_qdisc() {
   elif [ -x /sbin/tc ]; then bin="/sbin/tc"
   fi
   [ -n "$bin" ] || return 0
-  $SUDO "$bin" qdisc replace dev "$dev" root "$q" >/dev/null 2>&1 || true
+  $SUDO "$bin" qdisc replace dev "$dev" root "$q" >/dev/null 2>&1 ||
+    warn "Не удалось переключить очередь $dev на $q. Изменено только значение по умолчанию."
 }
 
 # BBR + Cake: файл в /etc/sysctl.d применяет systemd-sysctl при каждой загрузке.
@@ -255,13 +271,13 @@ bbr_previous() {
 }
 
 enable_bbr() {
-  local cc qdisc note avail
+  local cc qdisc note avail target=cake tmp=""
   if ! cc="$(sysctl_read net.ipv4.tcp_congestion_control)" || [ -z "$cc" ]; then
     warn "Не удалось прочитать текущий алгоритм TCP."
     return 1
   fi
   qdisc="$(sysctl_read net.core.default_qdisc)"
-  [ -n "$qdisc" ] || qdisc="?"
+  [ -n "$qdisc" ] || { warn "Не удалось прочитать текущую очередь пакетов."; return 1; }
 
   # BBR и cake обычно модули: без modprobe sysctl их не увидит.
   modprobe_load tcp_bbr || true
@@ -277,49 +293,46 @@ enable_bbr() {
   note="$($SUDO grep -m1 '^# scriptest: было ' "$BBR_CONF" 2>/dev/null || true)"
   [ -n "$note" ] || note="# scriptest: было cc=${cc:-?} qdisc=${qdisc:-?}"
 
-  if ! (umask 022; printf '%s\nnet.core.default_qdisc=cake\nnet.ipv4.tcp_congestion_control=bbr\n' "$note" |
-       $SUDO tee "$BBR_CONF" >/dev/null); then
-    warn "Не удалось записать $BBR_CONF."
+  # До проверки обоих sysctl не трогаем текущий интерфейс и прежний конфиг.
+  if ! sysctl_write net.ipv4.tcp_congestion_control=bbr ||
+     [ "$(sysctl_read net.ipv4.tcp_congestion_control)" != bbr ]; then
+    if [ "$(sysctl_read net.ipv4.tcp_congestion_control)" != "$cc" ]; then
+      sysctl_write "net.ipv4.tcp_congestion_control=$cc" || warn "Не удалось вернуть $cc."
+    fi
+    warn "BBR не включился: проверь поддержку ядра и права."
     return 1
   fi
-  sysctl_write net.core.default_qdisc=cake || true
-  sysctl_write net.ipv4.tcp_congestion_control=bbr || true
-
-  # systemd-sysctl читает /etc/sysctl.d при загрузке: включаем и перезапускаем,
-  # чтобы настройка применилась сразу и пережила перезагрузку.
+  if ! sysctl_write net.core.default_qdisc=cake || [ "$(sysctl_read net.core.default_qdisc)" != cake ]; then
+    target=fq_codel
+    sysctl_write net.core.default_qdisc=fq_codel || true
+  fi
+  if [ "$(sysctl_read net.core.default_qdisc)" != "$target" ] ||
+     ! tmp="$($SUDO mktemp "$BBR_CONF.XXXXXX")" ||
+     ! printf '%s\nnet.core.default_qdisc=%s\nnet.ipv4.tcp_congestion_control=bbr\n' "$note" "$target" |
+       $SUDO tee "$tmp" >/dev/null ||
+     ! $SUDO chmod 644 "$tmp" || ! $SUDO mv -fT -- "$tmp" "$BBR_CONF"; then
+    [ -z "${tmp:-}" ] || $SUDO rm -f -- "$tmp"
+    sysctl_write "net.core.default_qdisc=$qdisc" || warn "Не удалось вернуть $qdisc."
+    sysctl_write "net.ipv4.tcp_congestion_control=$cc" || warn "Не удалось вернуть $cc."
+    warn "Не удалось применить и сохранить BBR + $target."
+    return 1
+  fi
+  # Параметры уже применены. Перезапуск sysctl затронул бы и чужие конфиги.
   if command -v systemctl >/dev/null 2>&1; then
     $SUDO systemctl enable systemd-sysctl >/dev/null 2>&1 || true
-    $SUDO systemctl restart systemd-sysctl >/dev/null 2>&1 || true
   elif command -v rc-update >/dev/null 2>&1; then
     $SUDO rc-update add sysctl default >/dev/null 2>&1 || true
-    $SUDO rc-service sysctl restart >/dev/null 2>&1 || true
   fi
-
-  # Cake есть не во всех ядрах — тогда честно оставляем fq_codel.
-  if [ "$(sysctl_read net.core.default_qdisc)" = cake ]; then
-    qdisc="cake"
-  else
-    qdisc="fq_codel"
-    (umask 022; printf '%s\nnet.core.default_qdisc=%s\nnet.ipv4.tcp_congestion_control=bbr\n' "$note" "$qdisc" |
-      $SUDO tee "$BBR_CONF" >/dev/null)
-    sysctl_write "net.core.default_qdisc=$qdisc" || true
-    warn "Cake недоступен в этом ядре — оставил $qdisc."
-  fi
-
-  # default_qdisc действует на новые интерфейсы, текущий переключаем вручную.
-  set_qdisc "$(default_iface)" "$qdisc"
-
-  if [ "$(sysctl_read net.ipv4.tcp_congestion_control)" = bbr ]; then
-    ok "BBR + $qdisc включены и сохранены после перезагрузки."
-    return 0
-  fi
-  $SUDO rm -f "$BBR_CONF"
-  warn "BBR не включился: проверь поддержку ядра и права. Конфиг не сохранён."
-  return 1
+  [[ "$target" == cake ]] || warn "Cake недоступен в этом ядре — оставил $target."
+  set_qdisc "$(default_iface)" "$target"
+  ok "BBR + $target применены и записаны в $BBR_CONF."
 }
 
 disable_bbr() {
-  local cc qdisc avail now_cc now_qd
+  local cc qdisc avail now_cc now_qd old_cc old_qd
+  old_cc="$(sysctl_read net.ipv4.tcp_congestion_control)"
+  old_qd="$(sysctl_read net.core.default_qdisc)"
+  [[ -n "$old_cc" && -n "$old_qd" ]] || { warn "Не удалось прочитать текущие настройки TCP."; return 1; }
   cc="$(bbr_previous cc cubic)"
   qdisc="$(bbr_previous qdisc fq_codel)"
 
@@ -329,22 +342,19 @@ disable_bbr() {
     cc="${avail%% *}"
   fi
 
-  $SUDO rm -f "$BBR_CONF"
   sysctl_write "net.ipv4.tcp_congestion_control=$cc" || true
   sysctl_write "net.core.default_qdisc=$qdisc" || true
-  if command -v systemctl >/dev/null 2>&1; then
-    $SUDO systemctl restart systemd-sysctl >/dev/null 2>&1 || true
-  fi
-
-  set_qdisc "$(default_iface)" "$qdisc"
 
   now_cc="$(sysctl_read net.ipv4.tcp_congestion_control)"
   now_qd="$(sysctl_read net.core.default_qdisc)"
-  if [ "$now_cc" = "$cc" ] && [ "$now_qd" = "$qdisc" ]; then
+  if [ "$now_cc" = "$cc" ] && [ "$now_qd" = "$qdisc" ] && $SUDO rm -f "$BBR_CONF"; then
+    set_qdisc "$(default_iface)" "$qdisc"
     ok "Вернул прежние настройки TCP: $cc / $qdisc."
     return 0
   fi
-  warn "Не удалось вернуть настройки TCP (сейчас $now_cc / $now_qd)."
+  sysctl_write "net.ipv4.tcp_congestion_control=$old_cc" || warn "Не удалось вернуть $old_cc."
+  sysctl_write "net.core.default_qdisc=$old_qd" || warn "Не удалось вернуть $old_qd."
+  warn "Не удалось выключить BBR. Конфиг оставлен в $BBR_CONF."
   return 1
 }
 
@@ -386,77 +396,49 @@ detect_pkg() {
 }
 
 install_deps() {
-  local need=() cmd
-  for cmd in curl wget zip unzip jq bc nc dig ip timeout; do
-    command -v "$cmd" >/dev/null 2>&1 || need+=("$cmd")
-  done
-  local need_sysbench=0
-  if ! command -v sysbench >/dev/null 2>&1 && [ "$PKG" != pacman ]; then
-    need_sysbench=1
-  fi
-
-  if [ ${#need[@]} -eq 0 ] && (( ! need_sysbench )); then
-    return 0
-  fi
-
-  if [ -z "$PKG" ]; then
-    warn "Пакетный менеджер не определён — зависимости не устанавливаю."
-  else
-    local list=("${need[@]}")
-    (( need_sysbench )) && list+=("sysbench")
-    info "Устанавливаю зависимости: ${list[*]}"
-    case "$PKG" in
-      apt)
-        $SUDO apt-get update -y >/dev/null 2>&1 || true
-        if [ ${#need[@]} -gt 0 ]; then
-          $SUDO apt-get install -y curl wget zip unzip ca-certificates jq bc netcat-openbsd dnsutils iproute2 coreutils >/dev/null 2>&1 ||
-            warn "Не удалось установить часть базовых пакетов через apt."
-        fi
-        if (( need_sysbench )); then
-          $SUDO apt-get install -y sysbench >/dev/null 2>&1 || true
-        fi
-        ;;
-      dnf|yum)
-        if [ ${#need[@]} -gt 0 ]; then
-          $SUDO "$PKG" install -y curl wget zip unzip jq bc nmap-ncat bind-utils iproute coreutils >/dev/null 2>&1 ||
-            warn "Не удалось установить часть базовых пакетов через $PKG."
-        fi
-        if (( need_sysbench )); then
-          $SUDO "$PKG" install -y epel-release >/dev/null 2>&1 || true
-          $SUDO "$PKG" install -y sysbench >/dev/null 2>&1 || true
-        fi
-        ;;
-      pacman)
-        # sysbench в Arch только в AUR; -S --needed без -y избегает частичного обновления.
-        if [ ${#need[@]} -gt 0 ]; then
-          $SUDO pacman -S --noconfirm --needed curl wget zip unzip jq bc gnu-netcat bind iproute2 coreutils >/dev/null 2>&1 ||
-            warn "Не удалось установить часть базовых пакетов через pacman (при устаревшей базе выполни pacman -Syu)."
-        fi
-        ;;
-      zypper)
-        if [ ${#need[@]} -gt 0 ]; then
-          $SUDO zypper --non-interactive install curl wget zip unzip jq bc netcat-openbsd bind-utils iproute2 coreutils >/dev/null 2>&1 ||
-            warn "Не удалось установить часть базовых пакетов через zypper."
-        fi
-        if (( need_sysbench )); then
-          $SUDO zypper --non-interactive install sysbench >/dev/null 2>&1 || true
-        fi
-        ;;
-      apk)
-        if [ ${#need[@]} -gt 0 ]; then
-          $SUDO apk add curl wget zip unzip jq bc netcat-openbsd bind-tools iproute2 >/dev/null 2>&1 ||
-            warn "Не удалось установить часть базовых пакетов через apk."
-        fi
-        if (( need_sysbench )); then
-          $SUDO apk add sysbench >/dev/null 2>&1 || true
-        fi
-        ;;
+  local cmd pkg id need_sysbench=0
+  local -a commands=(curl timeout) need=() install=()
+  (( MAKE_PNG && MAKE_ZIP )) && commands+=(zip unzip)
+  for id in "${SELECTED[@]}"; do
+    case "$id" in
+      sysbench|ram) command -v sysbench >/dev/null || need_sysbench=1 ;;
+      net-quality) commands+=(ping) ;;
+      geocheck) commands+=(tar) ;;
+      ipcheck|ipregion|dpi|insta|speed-*|yabs) commands+=(wget jq bc nc dig ip) ;;
     esac
+  done
+  for cmd in "${commands[@]}"; do
+    command -v "$cmd" >/dev/null && continue
+    pkg="$cmd"
+    case "$cmd:$PKG" in
+      timeout:*) pkg=coreutils ;;
+      ping:apt) pkg=iputils-ping ;; ping:*) pkg=iputils ;;
+      nc:dnf|nc:yum) pkg=nmap-ncat ;; nc:pacman) pkg=gnu-netcat ;; nc:*) pkg=netcat-openbsd ;;
+      dig:apt) pkg=dnsutils ;; dig:pacman) pkg=bind ;; dig:apk) pkg=bind-tools ;; dig:*) pkg=bind-utils ;;
+      ip:dnf|ip:yum) pkg=iproute ;; ip:*) pkg=iproute2 ;;
+    esac
+    [[ " ${need[*]} " == *" $pkg "* ]] || need+=("$pkg")
+  done
+  [[ "$PKG" == pacman ]] && need_sysbench=0
+  (( ${#need[@]} || need_sysbench )) || return 0
+  case "$PKG" in
+    apt) install=(apt-get install -y)
+      $SUDO apt-get update -y >/dev/null 2>&1 || warn "Не удалось обновить индекс apt." ;;
+    dnf|yum) install=("$PKG" install -y) ;;
+    pacman) install=(pacman -S --noconfirm --needed) ;;
+    zypper) install=(zypper --non-interactive install) ;;
+    apk) install=(apk add) ;;
+    *) warn "Пакетный менеджер не определён."; return 0 ;;
+  esac
+  if (( ${#need[@]} )); then
+    info "Устанавливаю зависимости: ${need[*]}"
+    $SUDO "${install[@]}" "${need[@]}" >/dev/null 2>&1 || warn "Не удалось установить часть пакетов через $PKG."
   fi
-
-  # Sysbench: если не поставился пакетом — предупреждаем (Arch/AUR и минимальные репо)
-  if ! command -v sysbench >/dev/null 2>&1; then
-    warn "sysbench не найден — тест CPU будет пропущен."
+  if (( need_sysbench )); then
+    if [[ "$PKG" == dnf || "$PKG" == yum ]]; then
+      $SUDO "${install[@]}" epel-release >/dev/null 2>&1 || true
+    fi
+    $SUDO "${install[@]}" sysbench >/dev/null 2>&1 || warn "Не удалось установить sysbench."
   fi
 }
 
@@ -496,7 +478,7 @@ ensure_renderer() {
     *) warn "Нет рендерера для $os/$arch. Оставлю текстовые логи."; return 1 ;;
   esac
   RENDER_DIR="$(mktemp -d)" || return 1
-  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v1/$asset"
+  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v2/$asset"
   info "Готовлю рендерер ($os/$arch)..."
   if ! curl -fsSL --retry 1 --max-time 120 "$url" -o "$RENDER_DIR/render"; then
     cleanup_renderer
@@ -587,6 +569,7 @@ setup_workdir() {
 # Запуск тестов
 # ----------------------------------------------------------------------------
 declare -a RESULTS=()
+declare -A TEST_STATUSES=()
 TESTS_ELAPSED=0
 
 # Оставляем в потоке ANSI-цвета (включая truecolor и фоны — рендерер их
@@ -736,8 +719,12 @@ run_job() {
     TMPDIR="$work" "${timeout_cmd[@]}" bash -o pipefail -c "$cmd" </dev/null > raw 2>&1 &
     runner=$!
     set +m
-    show_live "$runner" "$label" < raw
+    show_live "$runner" "$label" "$tmo" < raw
     wait "$runner"; rc=$?
+    # --foreground сигналит только оболочке. Потомки ещё могут писать в raw.
+    if (( rc == 124 || rc == 137 || rc == 143 )); then
+      kill -KILL -- "-$runner" 2>/dev/null || true
+    fi
     runner=''
     sanitize_stream < raw >> "$log" || exit 125
     exit "$rc"
@@ -749,7 +736,7 @@ status_from_rc() {
   local rc="$1" log="$2"
   if (( rc == 124 || rc == 137 )); then printf 'TIMEOUT'
   elif (( rc >= 128 )); then printf 'KILLED'
-  elif (( rc != 0 )) || [ ! -s "$log" ]; then printf 'FAILED'
+  elif (( rc != 0 )) || ! awk '{gsub(/\033\[[0-9;]*m/, ""); if (/[^[:space:]]/) {seen=1; exit}} END {exit !seen}' "$log"; then printf 'FAILED'
   else printf 'OK'; fi
 }
 
@@ -757,6 +744,7 @@ announce_result() {
   local id="$1" rc="$2" status="$3" duration="$4"
   case "$status" in
     TIMEOUT) warn "Тест '$id' прерван по таймауту ($duration)." ;;
+    PARTIAL) warn "Тест '$id' выполнен частично ($duration)." ;;
     KILLED)  warn "Тест '$id' убит сигналом SIG$((rc - 128)) ($duration)." ;;
     FAILED)
       if (( rc != 0 )); then warn "Тест '$id' завершился с ошибкой (код $rc, $duration)."
@@ -787,6 +775,7 @@ run_test() {
   TESTS_ELAPSED=$((TESTS_ELAPSED + elapsed))
   duration="$(format_duration "$elapsed")"
   status="$(status_from_rc "$rc" "$body")"
+  if [[ "$id" == net-quality && "$rc" == 3 ]]; then status=PARTIAL; fi
   announce_result "$id" "$rc" "$status" "$duration"
   write_log_header "$log" "$title"
   cat "$body" >> "$log" || { rm -f -- "$body"; die "Не удалось записать $log"; }
@@ -822,8 +811,9 @@ run_ipcheck() {
       label="[$TEST_NO/$TEST_TOTAL] $label"
     fi
     part_start=$SECONDS
+    # Код 60 у curl означает ошибку TLS, у IPQuality — отсутствие IPv6.
     run_job "ipcheck-$fam" "$label" "$rem" \
-      "curl -fsSL https://ip.check.place 2>/dev/null > ipcheck.sh && bash ipcheck.sh -l en $flag 2>/dev/null" "$log"
+      "curl -fsSL https://ip.check.place > ipcheck.sh || exit 1; bash ipcheck.sh -p -l en $flag 2>/dev/null" "$log"
     rc=$?
     if (( rc == 130 )); then exit 130; fi
     if (( rc == 125 )); then die "Не удалось запустить тест или сохранить вывод в $log"; fi
@@ -864,6 +854,12 @@ run_ipcheck() {
       esac
     done
   fi
+  if (( rem < 1 )); then
+    [[ "$status" == OK ]] && status=PARTIAL
+    (( ${#statuses[@]} )) || status=TIMEOUT
+  elif [[ "$status" != OK && " ${statuses[*]} " == *" OK "* ]]; then
+    status=PARTIAL
+  fi
   announce_result ipcheck "$bad_rc" "$status" "$duration"
   RESULTS+=("ipcheck|$status|$duration")
   for log in ${logs[@]+"${logs[@]}"}; do
@@ -877,7 +873,7 @@ run_ipcheck() {
 write_geocheck_parts() {
   local src="$1" title="$2" status="$3" duration="$4"
   local -a lines=() cuts=() logs=()
-  local total parts p i b target best bestdist lo hi prev start end n log blanks base
+  local total parts p i b target best bestdist lo hi start end n log blanks base
   mapfile -t lines < "$src" || true
   total=${#lines[@]}
   parts=1
@@ -888,11 +884,11 @@ write_geocheck_parts() {
   fi
   if (( parts > 1 )); then
     blanks="$(grep -n '^[[:space:]]*$' "$src" | cut -d: -f1)"
-    prev=0
     for ((p=1; p<parts; p++)); do
       target=$(( total * p / parts ))
-      lo=$(( prev + 4 ))
-      hi=$(( total - 4 * (parts - p) ))
+      # Не отрезаем почти пустую страницу ради далёкого разделителя.
+      lo=$(( target - total / (4 * parts) ))
+      hi=$(( target + total / (4 * parts) ))
       (( lo < 1 )) && lo=1
       (( hi > total - 1 )) && hi=$(( total - 1 ))
       best=0
@@ -907,7 +903,6 @@ write_geocheck_parts() {
         if (( target < lo )); then best=$lo; elif (( target > hi )); then best=$hi; else best=$target; fi
       fi
       cuts+=("$best")
-      prev=$best
     done
   fi
   start=1
@@ -973,40 +968,112 @@ run_speed() {
   fi
 }
 
-run_sysbench() {
-  if ! command -v sysbench >/dev/null 2>&1; then
-    info ">> Sysbench пропущен (не установлен)."
-    RESULTS+=("sysbench|SKIPPED|—")
-    return
-  fi
-  run_test "sysbench" "$(test_field sysbench title)" "$(test_field sysbench tmo)" "sysbench cpu run --threads=1"
+# Эти функции выполняются внутри run_job в отдельной группе процессов.
+bench_steal() {
+  export LC_ALL=C
+  local i
+  {
+    for ((i=0; i<=5; i++)); do
+      head -n 1 /proc/stat || return 1
+      (( i == 5 )) || sleep 1
+    done
+  } | awk '
+    $1 != "cpu" || NF < 9 {exit 1}
+    {
+      # Поля guest уже учтены в user/nice.
+      total=0; for(i=2;i<=9;i++) total+=$i
+      if (NR>1) {
+        dt=total-prev; ds=$9-old
+        if (dt<=0 || ds<0 || ds>dt) exit 1
+        pct=100*ds/dt; if(pct>peak) peak=pct
+        ticks+=dt; stolen+=ds
+        printf "  %d s    %.2f%%\n",NR-1,pct
+        fflush()
+      }
+      prev=total; old=$9
+    }
+    END {
+      if(NR!=6 || !ticks) exit 1
+      printf "\n  CPU Steal: %.2f%%  ·  max %.2f%%\n",100*stolen/ticks,peak
+    }'
+}
+
+bench_ram() {
+  export LC_ALL=C
+  local op
+  echo '  sysbench · 1 поток · блок 32 МиБ · до 3 с на операцию'
+  for op in read write; do
+    sysbench memory --threads=1 --memory-block-size=32M --memory-total-size=4096G \
+      --time=3 --memory-oper="$op" run |
+      awk -v op="$op" '
+        /MiB transferred/ && match($0, /[0-9.]+ MiB\/sec/) {
+          rate=substr($0,RSTART,RLENGTH)+0
+          printf "  %-6s  %.2f MiB/s\n",op,rate
+        }
+        END {if(!rate) exit 1}' || { echo "Не удалось измерить $op."; return 1; }
+  done
+}
+
+bench_quality() {
+  export LC_ALL=C
+  local node host city replies=0 raw
+  echo '  ICMP · 10 пакетов на узел · средний RTT, джиттер, потери'
+  for node in fsn1:Фалькенштайн ash:Ашберн sin:Сингапур; do
+    host="${node%:*}-speed.hetzner.com"
+    city="${node#*:}"
+    # Код ping зависит от реализации. Потери считаем по числу отправленных пакетов.
+    raw="$(ping -n -c 10 -i 0.3 -W 2 "$host" 2>&1)" || true
+    if awk -v city="$city" '
+      /packets transmitted/ {sent=$1; got=$4}
+      /bytes from/ && match($0,/time[=<][0-9.]+/) {
+        t=substr($0,RSTART+5,RLENGTH-5)+0
+        if(n) jitter+=(t>last ? t-last : last-t)
+        last=t; sum+=t; n++
+      }
+      END {
+        if(!sent || got<2 || n!=got || got>sent) exit 1
+        printf "  %s  RTT %.2f ms  jitter %.2f ms  loss %.1f%%\n",city,sum/n,jitter/(n-1),100*(sent-got)/sent
+      }' <<< "$raw"; then
+      replies=$((replies+1))
+    else
+      printf '  %s  N/A · недостаточно ответов (%s)\n' "$city" "$host"
+    fi
+  done
+  (( replies > 0 )) || { echo 'Проверь DNS и доступность ICMP.'; return 1; }
+  (( replies == 3 )) || return 3
 }
 
 run_yabs() {
-  local cmd="curl -fsSL https://yabs.sh | bash -s -- -4"
-  if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
-    cmd="curl -fsSL https://yabs.sh | $SUDO bash -s -- -4"
-  fi
+  local cmd="curl -fsSL https://yabs.sh > yabs.sh && $SUDO bash yabs.sh -4"
   run_test "yabs" "$(test_field yabs title)" "$(test_field yabs tmo)" "$cmd"
 }
 
 run_test_by_id() {
-  local id="$1" title tmo
+  local id="$1" title tmo required=""
   title="$(test_field "$id" title)"
   tmo="$(test_field "$id" tmo)"
+  case "$id" in
+    sysbench|ram) required=sysbench ;;
+    net-quality) required=ping ;;
+  esac
+  if [[ -n "$required" ]] && ! command -v "$required" >/dev/null; then
+    warn "$title: пропускаю, нет $required."
+    RESULTS+=("$id|SKIPPED|—")
+    return 0
+  fi
   case "$id" in
     ipcheck)     run_ipcheck "$title" "$tmo" ;;
     # ipregion включает цвета только если stdout — терминал. В логе его нет,
     # поэтому убираем проверку -t 1 прямо в скачиваемом скрипте (NO_COLOR работает).
     ipregion)
-      run_test "$id" "$title" "$tmo" "wget -qO- https://github.com/vernette/ipregion/raw/master/ipregion.sh | sed 's/-t 1 \&\& //' | bash -s --"
+      run_test "$id" "$title" "$tmo" "wget -qO- https://github.com/vernette/ipregion/raw/master/ipregion.sh > ipregion.sh && sed 's/-t 1 \&\& //' ipregion.sh | bash -s --"
       grep -qF $'\033[' "$OUT/$id.txt" ||
         warn "В логе ipregion нет ANSI-цветов — замена '-t 1' могла перестать работать."
       ;;
     dpi)         run_test "$id" "$title" "$tmo" "wget -qO- https://github.com/vernette/censorcheck/raw/master/censorcheck.sh > dpi.sh && bash dpi.sh --mode dpi" ;;
     insta)       run_test "$id" "$title" "$tmo" "curl -fsSL https://bench.openode.xyz/checker_inst.sh > insta.sh && bash insta.sh" ;;
-    speed-ru)    run_test "$id" "$title" "$tmo" "wget -qO- https://bench.tlab.pw | bash" ;;
-    speed-world) run_speed "$id" "$title" "$tmo" "wget -qO- https://bench.sh | bash" "wget -qO- https://speed.tlab.pw | bash" ;;
+    speed-ru)    run_test "$id" "$title" "$tmo" "wget -qO- https://bench.tlab.pw > speed.sh && bash speed.sh" ;;
+    speed-world) run_speed "$id" "$title" "$tmo" "wget -qO- https://bench.sh > speed.sh && bash speed.sh" "wget -qO- https://speed.tlab.pw > speed.sh && bash speed.sh" ;;
     yabs)        run_yabs ;;
     geocheck)
       # GeoCheck отключает цвета при записи в файл. В контейнер его лаунчер
@@ -1014,9 +1081,12 @@ run_test_by_id() {
       local palette='15;0'
       [[ "$THEME" == light ]] && palette='0;15'
       run_geocheck "$title" "$tmo" \
-        "curl -fsSL https://geocheck.ing | CLICOLOR_FORCE=1 COLORTERM=truecolor COLORFGBG='$palette' sh -s -- --runtime binary"
+        "curl -fsSL https://geocheck.ing > geo.sh && CLICOLOR_FORCE=1 COLORTERM=truecolor COLORFGBG='$palette' sh geo.sh --runtime binary"
       ;;
-    sysbench)    run_sysbench ;;
+    sysbench)    run_test "$id" "$title" "$tmo" "LC_ALL=C sysbench cpu --threads=1 run" ;;
+    steal)       run_test "$id" "$title" "$tmo" "$(declare -f bench_steal); bench_steal" ;;
+    ram)         run_test "$id" "$title" "$tmo" "$(declare -f bench_ram); bench_ram" ;;
+    net-quality) run_test "$id" "$title" "$tmo" "$(declare -f bench_quality); bench_quality" ;;
     *) warn "Неизвестный тест: $id" ;;
   esac
 }
@@ -1118,6 +1188,215 @@ render_pngs() {
 # ----------------------------------------------------------------------------
 # Отчёт и ZIP
 # ----------------------------------------------------------------------------
+# Один результат на выбранный тест. Успешный резерв заменяет неудачную попытку
+# в счётчике и --strict, обе попытки остаются в логах и Markdown.
+collect_results() {
+  local r id st duration
+  TEST_STATUSES=()
+  for r in "${RESULTS[@]}"; do
+    IFS='|' read -r id st duration <<< "$r"
+    TEST_STATUSES[${id%-fallback}]="$st"
+  done
+  TESTS_OK=0
+  for st in "${TEST_STATUSES[@]}"; do
+    if [[ "$st" == OK ]]; then TESTS_OK=$((TESTS_OK+1)); fi
+  done
+}
+
+# Пороговые оценки — ориентир по этому прогону. Отсутствующие измерения
+# остаются N/A. Логи разбираются как данные, без выполнения их содержимого.
+write_verdict() {
+  local id st file
+  local -a logs=("$SYSINFO_FILE") issues=()
+  for id in "${SELECTED[@]}"; do
+    st="${TEST_STATUSES[$id]:-SKIPPED}"
+    [[ "$st" == OK ]] || issues+=("$id: $st")
+    [[ "$st" == OK || "$st" == PARTIAL ]] || continue
+    case "$id" in
+      ipcheck)
+        for file in "$OUT"/ipcheck-v{4,6}.txt; do
+          if [[ -f "$file" ]] && tail -n 1 "$file" | grep -qF '[scriptest] OK '; then logs+=("$file"); fi
+        done ;;
+      geocheck)
+        for file in "$OUT"/geocheck*.txt; do [[ -f "$file" ]] && logs+=("$file"); done ;;
+      speed-world) if [[ -f "$OUT/$id-fallback.txt" ]]; then logs+=("$OUT/$id-fallback.txt"); else logs+=("$OUT/$id.txt"); fi ;;
+      *) logs+=("$OUT/$id.txt") ;;
+    esac
+  done
+  local IFS=';'
+  LC_ALL=C awk -v done="$TESTS_OK/${#SELECTED[@]}" -v elapsed="$(format_duration "$TESTS_ELAPSED")" \
+    -v issues="${issues[*]}" -v theme="$THEME" '
+    function color(s,c) {return "\033[" c "m" s "\033[0m"}
+    function grade(n) {return n ? color(letter[n],"1;" ink[n]) : color("N/A",dim)}
+    function min(a,b) {return a<b ? a : b}
+    function high(x,a,b,c,d,e) {return x>=a?6:x>=b?5:x>=c?4:x>=d?3:x>=e?2:1}
+    function low(x,a,b,c,d,e) {return x<=a?6:x<=b?5:x<=c?4:x<=d?3:x<=e?2:1}
+    function rate(x) {return (x+0)*(x~/[Gg]/?1000:x~/[Kk]/?0.001:1)}
+    function note(g,s) {if(s!="") tips[++nt]=color(g>=4?"✓ ":"× ",g>=4?32:31) s}
+    function section(label,g,main,extra) {
+      print "  " label "  " grade(g) (!g?"  ":g==6?"   ":"    ") (main!=""?main:color("Нет измерений",dim))
+      if(extra!="") print "              " color(extra,dim)
+      print ""
+    }
+    function banner(g,   i,j,bits,x,s,col) {
+      # Пять столбцов, семь строк; пары пробелов с фоном образуют цельную букву.
+      glyph[1]="11111 10000 10000 11110 10000 10000 10000"
+      glyph[2]="11110 10001 10001 10001 10001 10001 11110"
+      glyph[3]="01111 10000 10000 10000 10000 10000 01111"
+      glyph[4]="11110 10001 10001 11110 10001 10001 11110"
+      glyph[5]="01110 10001 10001 11111 10001 10001 10001"
+      glyph[6]=glyph[5]; glyph[0]="01110 10001 00001 00010 00100 00000 00100"
+      split(glyph[g],bits," ")
+      for(i=1;i<=7;i++){
+        col="48;2;" sprintf("%d;%d;%d",red[g]-i*5,green[g]-i*4,blue[g]-i*3)
+        x=""
+        for(j=1;j<=5;j++) x=x (substr(bits[i],j,1)=="1"?color("  ",col):"  ")
+        s=(i==1?color(title,"1;" ink[g]):i==2?grades:i>=4?tips[i-3]:"")
+        print "  " x (g==6 && i==2?color("+","1;" ink[6]):" ") "    " s
+      }
+    }
+    BEGIN {
+      split("F D C B A A+",letter," ")
+      split("31 31 33 33 32 35",ink," "); ink[0]=34
+      split("255 255 255 255 155 201",red," "); red[0]=160
+      split("123 151 185 229 232 184",green," "); green[0]=172
+      split("126 114 105 145 177 255",blue," "); blue[0]=195
+      dim=theme=="light"?"38;2;79;92;114":"38;2;157;168;190"
+      line="  "; for(i=0;i<76;i++) line=line "─"
+      line=color(line,theme=="light"?"38;2;185;191;206":"38;2;65;72;89")
+    }
+    FNR==1 {src=FILENAME; sub(/^.*\//,"",src); sub(/\.txt$/,"",src)}
+    {gsub(/\033\[[0-9;]*m/,"")}
+    src=="sysbench" && /events per second:/ && $NF~/^[0-9.]+$/ {eps=$NF+0}
+    src=="steal" && $1=="CPU" && $2=="Steal:" {steal=$3+0; peak=$NF+0; haveSteal=1}
+    src=="ram" && $3=="MiB/s" {ram[$1]=$2+0}
+    src=="net-quality" && $2=="RTT" && $5=="jitter" && $8=="loss" {
+      if(!probes || $3+0<rtt){city=$1; rtt=$3+0}
+      if($6+0>jitter) jitter=$6+0
+      if($9+0>loss) loss=$9+0
+      probes++
+    }
+    src=="yabs" {
+      split($0,v,/\|/)
+      if($1=="Block" && $2=="Size") four=(v[2]~/^[ ]*4[kK] /)
+      if(four && ($1=="Read" || $1=="Write") && match(v[2],/\([0-9.]+[kKmM]?\)/)){
+        x=substr(v[2],RSTART+1,RLENGTH-2)
+        io[$1]=(x+0)*(x~/[kK]/?1000:x~/[mM]/?1000000:1)
+      }
+      if($1=="Geekbench" && $2~/^[4567]$/) gb=$2
+      if(gb && $2=="Core" && $4~/^[0-9]+$/) core[$1]=$4
+      if(v[3]~/[KMG]bits\/sec/ && v[4]~/[KMG]bits\/sec/ && min(rate(v[3]),rate(v[4]))>speed){
+        up=rate(v[3]); down=rate(v[4]); speed=min(up,down)
+      }
+    }
+    src~/^speed-/ && match($0,/[0-9.]+ [KMG]bps[ \t]+[0-9.]+ [KMG]bps/){
+      split(substr($0,RSTART,RLENGTH),v,/[ \t]+/)
+      if(min(rate(v[1] v[2]),rate(v[3] v[4]))>speed){
+        up=rate(v[1] v[2]); down=rate(v[3] v[4]); speed=min(up,down)
+      }
+    }
+    src~/^ipcheck-v/ && $1=="Service:" {ns=split($0,services," "); serviceFile=FILENAME}
+    src~/^ipcheck-v/ && $1=="Status:" {
+      for(i=2;i<=NF;i++){
+        if($i=="Yes") good++
+        else if($i~/^(Block|Limited|WebOnly|APPOnly|NoPrem\.|NF\.Only|China|IDC)$/){
+          bad++
+          if(!blocked && $i=="Block" && serviceFile==FILENAME && ns==NF && services[i]~/^[a-zA-Z0-9+]+$/)
+            blocked=services[i] ": блокировка для этого IPv" substr(src,length(src))
+        }
+      }
+    }
+    src~/^ipcheck-v/ && /DNSBL database:/ && match($0,/Blacklisted +[0-9]+/){
+      x=substr($0,RSTART,RLENGTH); sub(/^Blacklisted +/,"",x)
+      if(x+0>dnsbl) dnsbl=x+0
+      haveDns=1
+    }
+    src=="ipregion" && match($0,/[0-9]+\/[0-9]+ checks passed/){
+      split(substr($0,RSTART,RLENGTH),v,"/"); passed=v[1]+0; checks=v[2]+0
+    }
+    src~/^geocheck/ && / available .* restricted .* blocked/ {
+      if($2=="available" && $5=="restricted" && $8=="blocked"){geo=$1+0; geoTotal=geo+$4+$7}
+    }
+    END {
+      if(eps){cpu=high(eps,5000,3500,2000,1000,500); cp=sprintf("sysbench  %.0f событий/с",eps)}
+      if(core["Single"]){
+        cp=cp (cp?"  ·  ":"") "GB" gb "  " core["Single"] " / " (core["Multi"]?core["Multi"]:"—")
+        if(!cpu && gb==6) cpu=high(core["Single"],3000,2200,1500,1000,500)
+        if(!cpu && gb==4) cpu=high(core["Single"],7000,5500,4000,2500,1200)
+      }
+      if(haveSteal){
+        if(cpu) cpu=min(cpu,low(steal,0.5,1,3,5,10))
+        st=sprintf("Steal: в среднем %.2f%%, пик %.2f%%",steal,peak)
+        if(!cp){cp=st; st=""}
+      }
+      if(cpu) note(cpu,steal>3?st:cpu>=4?"Хорошая однопоточная производительность":"Низкий результат однопоточного теста")
+      if(io["Read"] && io["Write"]){
+        disk=high(min(io["Read"],io["Write"]),100000,50000,20000,10000,3000)
+        dp=sprintf("4K  чтение / запись: %.0f / %.0f IOPS",io["Read"],io["Write"])
+        note(disk,sprintf("Диск 4K: минимум %.0f IOPS при чтении и записи",min(io["Read"],io["Write"])))
+      }
+      if(speed){net=high(speed,2000,900,500,200,50); np=sprintf("Лучший узел: ↓ %.1f  ↑ %.1f Мбит/с",down,up)}
+      if(probes){
+        quality=min(low(loss,0,0,0,10,20),low(jitter,1,3,8,15,30))
+        net=net?min(net,quality):quality
+        nx=sprintf("Худшие значения: джиттер %.2f мс, потери %.1f%%",jitter,loss)
+        if(!np) np=sprintf("Мин. средний RTT: %.2f мс · %s · узлов %d/3",rtt,city,probes)
+      }
+      if(net) note(net,probes && (!speed || quality<4)?sprintf("Джиттер до %.2f мс, потери до %.1f%%",jitter,loss):sprintf("До %.0f Мбит/с в обоих направлениях",speed))
+      if(good+bad){passed=good+0; checks=good+bad; source="IPQuality"}
+      else if(checks) source="IP Region"
+      else if(geoTotal){passed=geo; checks=geoTotal; source="GeoCheck"}
+      if(checks){
+        ip=high(100*passed/checks,100,95,85,70,50)
+        iptext=sprintf("%s: пройдено %d из %d проверок",source,passed,checks)
+        if(haveDns){
+          ip=min(ip,low(dnsbl,0,0,1,3,5))
+          ix=sprintf("DNSBL: %d (максимум на один адрес)",dnsbl)
+        }
+        if(blocked) note(2,blocked)
+        else note(ip,dnsbl>1?ix:iptext)
+      }
+      sum=cpu+disk+net+ip; count=(cpu>0)+(disk>0)+(net>0)+(ip>0)
+      overall=count?int(sum/count+0.5):0
+      if(overall==6 && sum!=6*count) overall=5
+      split("Очень низкая|Низкая|Средняя|Хорошая|Отличная|Высшая",qualityNames,/\|/)
+      title=count?qualityNames[overall] " оценка":"Недостаточно данных для оценки"
+      if(count && count<4) title=title " · проверено категорий: " count "/4"
+      else if(ip && (ip<=3 || blocked)) title=title " · есть ограничения по IP"
+      else if(net && net<=3) title=title " · проверьте сеть"
+      else if(cpu && cpu<=3) title=title " · проверьте нагрузку на CPU"
+      else if(disk && disk<=3) title=title " · низкая скорость диска"
+      if(nt<4 && haveSteal && steal<=3) tips[++nt]=sprintf("Средний CPU Steal: %.2f%%",steal)
+      if(!nt && haveSteal) tips[++nt]=cp
+      if(nt<4 && ram["read"]) tips[++nt]=sprintf("RAM: %.0f / %.0f МиБ/с",ram["read"],ram["write"])
+      if(!nt) tips[++nt]="Смотрите результаты отдельных тестов"
+      grades="CPU " grade(cpu) "    Диск " grade(disk) "    Сеть " grade(net) "    IP " grade(ip)
+      print "  " color("SCRIPTEST","1;34") "  /  Оценка сервера                    Успешно " done "  ·  " elapsed
+      print line "\n"
+      banner(overall)
+      print "\n" line "\n"
+      section("CPU  ",cpu,cp,st)
+      if(ram["read"] && ram["write"]) print "  RAM         " sprintf("Чтение %.0f МиБ/с  ·  запись %.0f МиБ/с\n",ram["read"],ram["write"])
+      section("Диск ",disk,dp,"")
+      section("Сеть ",net,np,nx)
+      section("IP   ",ip,iptext,ix)
+      print line
+      print "  Итог  " grade(overall) "    " (count?sprintf("Среднее %.2f из 6  ·  N/A не учитывается",sum/count):"Нет оценённых категорий")
+      if(issues!=""){n=split(issues,badTests,";"); for(i=1;i<=n;i++) print "  " color(badTests[i],"33")}
+    }' "${logs[@]}"
+}
+
+make_verdict() {
+  collect_results
+  write_verdict > "$OUT/summary.txt" || die "Не удалось записать сводку."
+  REPORT_LOGS=(summary.txt "${REPORT_LOGS[@]}")
+  local -a previous=("${REPORT_IMAGES[@]}")
+  REPORT_IMAGES=()
+  render_pngs summary.txt
+  REPORT_IMAGES+=("${previous[@]}")
+  info "Успешно: $TESTS_OK/${#SELECTED[@]} · время тестов: $(format_duration "$TESTS_ELAPSED")"
+}
+
 make_summary() {
   local md="$OUT/summary.md"
   {
@@ -1289,6 +1568,7 @@ menu() {
     echo
     printf '  %b a)%b %sЗапустить ВСЕ тесты%s\n' \
       "${C_OK}${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
+    printf '  %b f)%b Быстрая проверка: CPU, Steal, RAM и сеть\n' "$C_OK" "$C_RESET"
     local screenshots="Скриншоты и ZIP" state="ВЫКЛ" state_color="$C_ERR"
     (( MAKE_ZIP )) || screenshots="Скриншоты (без ZIP)"
     if (( MAKE_PNG )); then state="ВКЛ"; state_color="$C_OK"; fi
@@ -1301,13 +1581,14 @@ menu() {
       warn "$notice"
       notice=""
     fi
-    printf '  %b▸%b Номера через запятую · a — все · 0 — скрины · u — утилиты · q — выход: ' "${C_INFO}" "${C_RESET}"
+    printf '  %b▸%b Номера через запятую · a — все · f — быстро · 0 — скрины · u — утилиты · q — выход: ' "${C_INFO}" "${C_RESET}"
     local choice
     read -r choice || return 1
     case "$choice" in
       q|Q) clear_screen; info "Выход."; exit 0 ;;
       0|s|S) MAKE_PNG=$((1 - MAKE_PNG)) ;;
       u|U) utilities_menu ;;
+      f|F) ONLY="$QUICK_TESTS" select_tests; return ;;
       a|A)
         if confirm_all; then
           select_tests
@@ -1354,6 +1635,7 @@ choose_tests() {
   local -a valid=()
   local id
   for id in ${SELECTED[@]+"${SELECTED[@]}"}; do
+    [[ ",$SKIP," == *",$id,"* ]] && continue
     if test_field "$id" tmo >/dev/null; then
       [[ " ${valid[*]:-} " == *" $id "* ]] || valid+=("$id")
     else warn "Неизвестный тест: $id"
@@ -1391,11 +1673,11 @@ main() {
   local bbr_offered=0
   choose_tests
   detect_pkg
-  install_deps
-  umask 077
   trap cleanup_renderer EXIT
 
   while true; do
+    (umask 022; install_deps)
+    umask 077
     if (( ASK_BBR && ! bbr_offered )); then
       offer_bbr
       bbr_offered=1
@@ -1417,8 +1699,10 @@ main() {
       run_test_by_id "$id"
     done
 
+    make_verdict
     make_summary
     report_status=0
+    if (( STRICT && TESTS_OK < ${#SELECTED[@]} )); then report_status=1; fi
     make_zip || report_status=$?
 
     # Отчёт готов и архив собран: с терминалом возвращаемся в меню,

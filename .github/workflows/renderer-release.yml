@@ -7,7 +7,7 @@ on:
     inputs:
       tag:
         description: Тег релиза
-        default: renderer-v1
+        default: renderer-v2
         required: true
 
 permissions:
@@ -49,10 +49,9 @@ jobs:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/scriptest-render-linux-amd64 dist/scriptest-render-linux-arm64 --clobber
-          else
-            gh release create "$TAG" dist/scriptest-render-linux-amd64 dist/scriptest-render-linux-arm64 \
-              --title "scriptest-render $TAG" \
-              --notes "Готовый рендерер PNG для scriptest со встроенным JetBrains Mono. Сборка из renderer/ этим workflow."
-          fi
+          [[ "$TAG" =~ ^renderer-v[0-9]+$ ]]
+          grep -qF "/releases/download/$TAG/" scriptest.sh
+          # Опубликованные бинарники закреплены по SHA256 в старых версиях скрипта.
+          gh release create "$TAG" dist/scriptest-render-linux-amd64 dist/scriptest-render-linux-arm64 \
+            --target "$GITHUB_SHA" --title "scriptest-render $TAG" \
+            --notes "Рендерер PNG для scriptest со встроенным JetBrains Mono. Сборка из renderer/ этим workflow."

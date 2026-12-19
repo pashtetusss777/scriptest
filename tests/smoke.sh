@@ -23,6 +23,18 @@ source ./scriptest.sh
   [[ "${SELECTED[*]}" == 'yabs geocheck' ]]
 ) || die "Ведущий ноль (08/09) в меню ломает выбор."
 (
+  SKIP=geocheck
+  choose_tests <<< '1,9,10,11,12' >/dev/null
+  [[ "${SELECTED[*]}" == 'sysbench steal ram net-quality' ]] || exit 1
+  SKIP=ram
+  choose_tests <<< f >/dev/null
+  [[ "${SELECTED[*]}" == 'sysbench steal net-quality' && -z "$ONLY" ]] || exit 1
+  parse_flags --quick --strict
+  choose_tests
+  [[ "${SELECTED[*]}" == 'sysbench steal net-quality' && "$STRICT" == 1 ]]
+) || die "Ошибка выбора быстрого режима или --skip."
+bash scriptest.sh --banner | grep -qF "scriptest v$VERSION" || die "Нет баннера."
+(
   out="$(choose_tests <<< $'99\n1' 2>&1)"
   [[ "$out" == *'Некорректный номер: 99'* ]]
 ) || die "Ошибка неверного номера в меню не отображается после перерисовки."
@@ -158,6 +170,20 @@ run_test deadline 'Лимит времени' 1 'touch transient.txt; sleep 5'
   [[ "${RESULTS[0]}" == 'empty-out|FAILED|'* ]]
 ) || die "Пустой вывод при коде 0 ошибочно помечен как OK."
 (
+  OUT="$(mktemp -d "$scratch/children-XXXXXX")" || exit 1
+  MAKE_PNG=0
+  RESULTS=()
+  run_test blank 'Пустой вывод' 5 'printf "\033[1m  \t\033[0m\n"'
+  [[ "${RESULTS[0]}" == 'blank|FAILED|'* ]] || exit 1
+  run_test child 'Дочерний процесс' 1 'sleep 20 & echo $! > "$SMOKE_DIR/child"; wait'
+  [[ "${RESULTS[1]}" == 'child|TIMEOUT|'* ]] || exit 1
+  read -r child < "$scratch/child" || exit 1
+  if kill -0 "$child" 2>/dev/null && [[ "$(ps -o stat= -p "$child")" != Z* ]]; then
+    kill "$child" 2>/dev/null
+    exit 1
+  fi
+) || die "Пустой ANSI-вывод принят или при таймауте остался потомок."
+(
   fake="$scratch/fakeip"
   mkdir -p "$fake" || exit 1
   cat > "$fake/ip" <<'SH'
@@ -184,6 +210,7 @@ SH
 ipcheck_stub="$scratch/ipcheck-stub.sh"
 cat > "$ipcheck_stub" <<'SH'
 #!/bin/bash
+[[ " $* " == *' -p '* ]] || exit 1
 printf '\033[36m[progress] 33%%\033[0m\r' >&2
 printf 'SPONSOR SPAM\n' >&2
 case " $* " in
@@ -250,9 +277,29 @@ chmod +x "$ipcheck_stub"
   [ -s "$OUT/ipcheck-v4.txt" ] && [ ! -e "$OUT/ipcheck-v6.txt" ] || exit 3
 ) || die "IP Check Place не пропустил недоступный IPv6."
 (
+  OUT="$(mktemp -d "$scratch/tls-XXXXXX")" || exit 1
+  MAKE_PNG=0
+  RESULTS=()
+  curl() { echo 'echo incomplete-script-ran'; return 60; }
+  export -f curl
+  run_ipcheck sample 10
+  run_test_by_id geocheck
+  [[ "${RESULTS[0]}" == 'ipcheck|FAILED|'* && -s "$OUT/ipcheck-v6.txt" &&
+     "${RESULTS[1]}" == 'geocheck|FAILED|'* ]] || exit 1
+  ! grep -qF 'incomplete-script-ran' "$OUT/geocheck.txt"
+) || die "Ошибка TLS принята за отсутствие IPv6 или запущен неполный скрипт."
+(
+  OUT="$(mktemp -d "$scratch/ipcheck-time-XXXXXX")" || exit 1
+  MAKE_PNG=0
+  RESULTS=()
+  run_job() { echo 'IP QUALITY CHECK REPORT' >> "$5"; SECONDS=$((SECONDS+360)); }
+  run_ipcheck sample 360
+  [[ "${RESULTS[0]}" == 'ipcheck|PARTIAL|'* ]]
+) || die "IP Check Place пропустил IPv6 по таймауту без PARTIAL."
+(
   OUT="$(mktemp -d "$scratch/geocheck-XXXXXX")" || exit 1
   MAKE_PNG=0
-  # Подменяем только загрузку: проверяем окружение именно у sh после пайпа.
+  # Подменяем только загрузку: проверяем окружение у sh.
   curl() {
     [[ "$*" == '-fsSL https://geocheck.ing' ]] || return 1
     cat <<'SH'
@@ -290,6 +337,14 @@ SH
   grep -qF SECTION_C "$OUT/geocheck-3.txt" && ! grep -qF SECTION_B "$OUT/geocheck-3.txt" || exit 9
   [[ " ${REPORT_LOGS[*]} " == *' geocheck-1.txt '* && " ${REPORT_LOGS[*]} " == *' geocheck-3.txt '* ]] || exit 10
 ) || die "GeoCheck не разделился на 2-3 скриншота."
+(
+  OUT="$(mktemp -d "$scratch/geo-sparse-XXXXXX")" || exit 1
+  seq 150 | sed '5s/.*//;145s/.*//' > "$OUT/raw"
+  write_geocheck_parts "$OUT/raw" geo OK 00:01
+  for f in "$OUT"/geocheck-*.txt; do
+    [[ $(wc -l < "$f") == 54 ]] || exit 1
+  done
+) || die "Далёкие пустые строки нарушили разбиение GeoCheck."
 grep -qF $'\033[38;5;208mORANGE\033[0m' "$OUT/speed-test-fallback.txt" ||
   die "Цвет 256-палитры не сохранился."
 grep -qF $'\033[38;2;10;20;30mTRUE\033[0m' "$OUT/speed-test-fallback.txt" ||
@@ -320,6 +375,78 @@ if compgen -G "$OUT/.bench-*" >/dev/null; then die "Временные файл�
 [ ! -e "$scratch/bench-probe" ] || die "Тест оставил временный файл вне своей папки."
 
 ensure_renderer && [[ -x "$RENDER_BIN" ]] || die "Не удалось подготовить рендерер."
+(
+  OUT="$(mktemp -d "$scratch/fast-XXXXXX")" || exit 1
+  SYSINFO_FILE="$OUT/sysinfo.txt"
+  echo 'test system' > "$SYSINFO_FILE"
+  REPORT_LOGS=(sysinfo.txt)
+  REPORT_IMAGES=()
+  RESULTS=()
+  SELECTED=(sysbench steal ram net-quality)
+  sysbench() {
+    case "$*" in
+      cpu*) echo 'events per second: 2500.00' ;;
+      *memory-oper=read*) echo '42.00 MiB transferred (8523.00 MiB/sec)' ;;
+      *memory-oper=write*) echo '42.00 MiB transferred (7422.00 MiB/sec)' ;;
+      *) return 1 ;;
+    esac
+  }
+  ping() {
+    [[ "$*" != *sin-speed* ]] || return 2
+    printf '64 bytes from test time=4.0 ms\n64 bytes from test time=6.0 ms\n2 packets transmitted, 2 received\n'
+  }
+  head() {
+    if [[ "$*" == '-n 1 /proc/stat' ]]; then
+      sample=$(( ${sample:-0}+1 ))
+      echo "cpu $((sample*98)) 0 0 0 0 0 0 $((sample*2)) 0 0"
+    else command head "$@"; fi
+  }
+  export -f sysbench ping head
+  render_pngs sysinfo.txt
+  for id in "${SELECTED[@]}"; do run_test_by_id "$id"; done
+  make_verdict
+  [[ "$TESTS_OK" == 3 && "${TEST_STATUSES[net-quality]}" == PARTIAL ]] || exit 1
+  grep -qF 'CPU Steal: 2.00%' "$OUT/steal.txt" || exit 1
+  grep -qF 'RTT 5.00 ms  jitter 2.00 ms  loss 0.0%' "$OUT/net-quality.txt" || exit 1
+  grep -qF 'Чтение 8523 МиБ/с' "$OUT/summary.txt" || exit 1
+  grep -qF 'категорий: 2/4' "$OUT/summary.txt" || exit 1
+  make_summary
+  mkdir "$scratch/zip-fast" || exit 1
+  mv "$OUT" "$scratch/zip-fast/out" || exit 1
+  OUT="$scratch/zip-fast/out"
+  make_zip || exit 1
+  [[ "$(unzip -Z1 "$scratch/zip-fast/report.zip")" == $'summary.png\nsysinfo.png\nsysbench.png\nsteal.png\nram.png\nnet-quality.png' ]]
+) || die "Быстрая проверка, метрики или сводка в ZIP неверны."
+(
+  OUT="$(mktemp -d "$scratch/grades-XXXXXX")" || exit 1
+  SYSINFO_FILE="$OUT/sysinfo.txt"
+  echo 'test system' > "$SYSINFO_FILE"
+  MAKE_PNG=0
+  SELECTED=(yabs ipcheck speed-world)
+  RESULTS=('yabs|OK|00:00:20' 'ipcheck|OK|00:00:09' 'speed-world|FAILED|00:00:01' 'speed-world-fallback|OK|00:00:05')
+  printf 'Status: Yes Block Yes\nDNSBL database: Blacklisted 2\n[scriptest] OK · 00:00:09\n' > "$OUT/ipcheck-v4.txt"
+  printf 'no speed data\n' > "$OUT/speed-world-fallback.txt"
+  cat > "$OUT/yabs.txt" <<'LOG'
+Block Size | 4k            (IOPS) | 64k           (IOPS)
+Read       | 405.41 MB/s (101.3k) | 407.96 MB/s   (6.3k)
+Write      | 406.48 MB/s (101.6k) | 410.11 MB/s   (6.4k)
+Block Size | 512k          (IOPS) | 1m            (IOPS)
+Read       | 380.21 MB/s    (742) | 394.55 MB/s    (385)
+Test       | London, UK (10G) | 1.61 Gbits/sec | 900 Mbits/sec | 77.5 ms
+Geekbench 4 Benchmark Test:
+Single Core     | 4499
+Multi Core      | 13590
+LOG
+  make_verdict
+  [[ "$TESTS_OK" == 3 && ! -e "$OUT/summary.png" ]] || exit 1
+  grep -qF '101300 / 101600 IOPS' "$OUT/summary.txt" &&
+    grep -qF '↓ 900.0  ↑ 1610.0' "$OUT/summary.txt" &&
+    grep -qF 'пройдено 2 из 3' "$OUT/summary.txt" &&
+    grep -qF 'GB4  4499 / 13590' "$OUT/summary.txt" || exit 1
+  RESULTS=('yabs|FAILED|00:00:20' 'ipcheck|SKIPPED|—' 'speed-world|FAILED|00:00:01')
+  collect_results
+  write_verdict | grep -qF 'Недостаточно данных'
+) || die "Оценки по YABS, IPQuality или недоступным данным неверны."
 if [[ -n "${GITHUB_ACTIONS:-}" && -z "${SCRIPTEST_RENDER:-}" && -z "$RENDER_DIR" ]]; then
   die "CI не скачал рендерер."
 fi
@@ -422,11 +549,25 @@ cleanup_renderer
   ensure_renderer() { :; }
   render_pngs() { :; }
   run_test_by_id() { :; }
+  make_verdict() { :; }
   make_summary() { :; }
   make_zip() { return 1; }
   main --only sysbench
 )
 [[ $? == 1 ]] || die "Ошибка сборки ZIP потерялась при выходе."
+(
+  install_deps() { :; }
+  setup_workdir() {
+    SYSINFO_FILE="$OUT/sysinfo.txt"
+    echo sample > "$SYSINFO_FILE"
+    REPORT_LOGS=(sysinfo.txt)
+  }
+  run_test_by_id() { RESULTS+=("$1|FAILED|00:00:01"); }
+  OUT="$(mktemp -d "$scratch/strict-XXXXXX")" || exit 1
+  (main --only sysbench --no-png) || exit 1
+  (main --only sysbench --no-png --strict)
+  [[ $? == 1 && -s "$OUT/summary.md" && ! -e "$OUT/summary.png" ]]
+) || die "--strict должен вернуть 1 после сохранения отчёта."
 
 SUDO="" # Следующие проверки используют функции-заглушки вместо системных команд.
 BBR_CONF="$scratch/bbr.conf"
@@ -459,12 +600,18 @@ grep -qxF 'net.ipv4.tcp_congestion_control=bbr' "$BBR_CONF" || die "BBR не з�
 grep -qxF 'net.core.default_qdisc=cake' "$BBR_CONF" || die "Cake не записан в sysctl.d."
 [ "$(cat "$scratch/cc")" = bbr ] && [ "$(cat "$scratch/qdisc")" = cake ] ||
   die "BBR/Cake не применились."
-grep -qxF 'restart systemd-sysctl' "$scratch/systemctl-calls" ||
-  die "systemd-sysctl не перезапущен."
 disable_bbr || die "BBR не выключился."
 [ ! -e "$BBR_CONF" ] || die "Конфиг BBR не удалён."
 [ "$(cat "$scratch/cc")" = cubic ] && [ "$(cat "$scratch/qdisc")" = fq_codel ] ||
   die "Прежние настройки TCP не вернулись."
+(
+  BBR_CONF="$scratch/missing/bbr.conf"
+  ! enable_bbr && [[ "$(cat "$scratch/cc")" == cubic && "$(cat "$scratch/qdisc")" == fq_codel ]]
+) || die "После ошибки сохранения BBR остались изменённые настройки."
+(
+  sysctl_write() { return 1; }
+  ! enable_bbr && [[ ! -e "$BBR_CONF" && "$(cat "$scratch/qdisc")" == fq_codel ]]
+) || die "После отказа ядра включить BBR остался конфиг или изменилась очередь."
 if SSH_CONNECTION='2001:db8::1 999 2001:db8::2 22' disable_ipv6 <<< y; then
   die "IPv6 отключён внутри IPv6 SSH-сессии."
 fi
