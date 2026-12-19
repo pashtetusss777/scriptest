@@ -88,7 +88,7 @@ flowchart LR
 | 6 | speed-ru | Скорость к российским провайдерам (bench.tlab.pw) |
 | 7 | speed-world | Скорость к зарубежным провайдерам (bench.sh, резерв speed.tlab.pw) |
 | 8 | yabs | Диск, сеть iperf3, GeekBench ([YABS](https://yabs.sh)) |
-| 9 | geocheck | [GeoCheck](https://geocheck.ing) проверяет геолокацию IP. Входит в полный прогон. Пропустить: `--all --skip geocheck` |
+| 9 | geocheck | [GeoCheck](https://geocheck.ing) проверяет геолокацию IP. Длинный отчёт делится на 2–3 скриншота. Входит в полный прогон. Пропустить: `--all --skip geocheck` |
 
 ## Утилиты: BBR и IPv6
 

@@ -222,6 +222,27 @@ SH
     grep -qF "$expected" "$OUT/live" && grep -qF "$expected" "$OUT/geocheck.txt" || exit 1
   done
 ) || die "GeoCheck потерял цвета в терминале или логе."
+(
+  OUT="$(mktemp -d "$scratch/geocheck-split-XXXXXX")" || exit 1
+  MAKE_PNG=0
+  RESULTS=()
+  REPORT_LOGS=(sysinfo.txt)
+  cmd='printf "  geocheck sample\n\n"; for s in A B C; do printf "SECTION_%s\n" "$s"; for i in $(seq 1 50); do printf "  row %s %s\n" "$s" "$i"; done; printf "\n"; done'
+  run_geocheck 'GeoCheck — геолокация IP' 10 "$cmd" > "$OUT/live"
+  [[ "${RESULTS[0]}" == 'geocheck|OK|'* ]] || exit 1
+  [[ "${GEOCHECK_LOGS[*]}" == 'geocheck-1.txt geocheck-2.txt geocheck-3.txt' ]] || exit 2
+  [[ ! -e "$OUT/geocheck.txt" && ! -e "$OUT/.geocheck-full.txt" ]] || exit 3
+  for p in 1 2 3; do
+    log="$OUT/geocheck-$p.txt"
+    grep -qF "GeoCheck — геолокация IP · часть $p/3" "$log" || exit 4
+    grep -qF '[scriptest] OK · ' "$log" || exit 5
+    ! grep -qF '====' "$log" || exit 6
+  done
+  grep -qF SECTION_A "$OUT/geocheck-1.txt" && ! grep -qF SECTION_B "$OUT/geocheck-1.txt" || exit 7
+  grep -qF SECTION_B "$OUT/geocheck-2.txt" && ! grep -qF SECTION_A "$OUT/geocheck-2.txt" && ! grep -qF SECTION_C "$OUT/geocheck-2.txt" || exit 8
+  grep -qF SECTION_C "$OUT/geocheck-3.txt" && ! grep -qF SECTION_B "$OUT/geocheck-3.txt" || exit 9
+  [[ " ${REPORT_LOGS[*]} " == *' geocheck-1.txt '* && " ${REPORT_LOGS[*]} " == *' geocheck-3.txt '* ]] || exit 10
+) || die "GeoCheck не разделился на 2-3 скриншота."
 grep -qF $'\033[38;5;208mORANGE\033[0m' "$OUT/speed-test-fallback.txt" ||
   die "Цвет 256-палитры не сохранился."
 grep -qF $'\033[38;2;10;20;30mTRUE\033[0m' "$OUT/speed-test-fallback.txt" ||

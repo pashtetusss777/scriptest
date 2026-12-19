@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.28"
+VERSION="0.3.29"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -860,6 +860,96 @@ run_ipcheck() {
   if (( ${#logs[@]} > 0 )); then render_pngs "${logs[@]}"; fi
 }
 
+# GeoCheck печатает длинный отчёт: режем его на 2-3 скриншота по пустым
+# строкам между смысловыми блоками, чтобы не рвать таблицы посередине.
+write_geocheck_parts() {
+  local src="$1" title="$2" status="$3" duration="$4"
+  local -a lines=() cuts=() logs=()
+  local total parts p i b target best bestdist lo hi prev start end n log blanks base
+  mapfile -t lines < "$src" || true
+  total=${#lines[@]}
+  parts=1
+  if (( total >= 60 )); then
+    parts=$(( (total + 59) / 60 ))
+    (( parts < 2 )) && parts=2
+    (( parts > 3 )) && parts=3
+  fi
+  if (( parts > 1 )); then
+    blanks="$(grep -n '^[[:space:]]*$' "$src" | cut -d: -f1)"
+    prev=0
+    for ((p=1; p<parts; p++)); do
+      target=$(( total * p / parts ))
+      lo=$(( prev + 4 ))
+      hi=$(( total - 4 * (parts - p) ))
+      (( lo < 1 )) && lo=1
+      (( hi > total - 1 )) && hi=$(( total - 1 ))
+      best=0
+      bestdist=999999
+      for b in $blanks; do
+        if (( b >= lo && b <= hi )); then
+          if (( b > target )); then n=$(( b - target )); else n=$(( target - b )); fi
+          if (( n < bestdist )); then bestdist=$n; best=$b; fi
+        fi
+      done
+      if (( best == 0 )); then
+        if (( target < lo )); then best=$lo; elif (( target > hi )); then best=$hi; else best=$target; fi
+      fi
+      cuts+=("$best")
+      prev=$best
+    done
+  fi
+  start=1
+  for ((p=1; p<=parts; p++)); do
+    if (( p == parts )); then end=$total; else end=${cuts[p-1]}; fi
+    if (( parts == 1 )); then
+      base="geocheck.txt"
+      write_log_header "$OUT/$base" "$title"
+    else
+      base="geocheck-$p.txt"
+      write_log_header "$OUT/$base" "$title · часть $p/$parts"
+    fi
+    log="$OUT/$base"
+    if (( end >= start )); then
+      for ((i=start; i<=end; i++)); do
+        printf '%s\n' "${lines[i-1]}"
+      done >> "$log" || die "Не удалось записать $log"
+    fi
+    printf '\n[scriptest] %s · %s\n' "$status" "$duration" >> "$log" ||
+      die "Не удалось дописать $log"
+    logs+=("$base")
+    start=$(( end + 1 ))
+  done
+  rm -f -- "$src"
+  GEOCHECK_LOGS=("${logs[@]}")
+}
+
+run_geocheck() {
+  local title="$1" tmo="$2" cmd="$3"
+  local full="$OUT/.geocheck-full.txt" start duration status rc elapsed label log
+  : > "$full" || die "Не удалось подготовить $full"
+  info ">> $title (лимит $(format_duration "$tmo"))"
+  start=$SECONDS
+  label="$title"
+  if [ "${TEST_TOTAL:-0}" -gt 0 ]; then
+    label="[$TEST_NO/$TEST_TOTAL] ${title%% — *}"
+  fi
+  run_job geocheck "$label" "$tmo" "$cmd" "$full"
+  rc=$?
+  if (( rc == 130 )); then rm -f -- "$full"; exit 130; fi
+  if (( rc == 125 )); then rm -f -- "$full"; die "Не удалось запустить тест или сохранить вывод в $full"; fi
+  elapsed=$((SECONDS - start))
+  TESTS_ELAPSED=$((TESTS_ELAPSED + elapsed))
+  duration="$(format_duration "$elapsed")"
+  status="$(status_from_rc "$rc" "$full")"
+  announce_result geocheck "$rc" "$status" "$duration"
+  write_geocheck_parts "$full" "$title" "$status" "$duration"
+  for log in ${GEOCHECK_LOGS[@]+"${GEOCHECK_LOGS[@]}"}; do
+    [[ " ${REPORT_LOGS[*]:-} " == *" $log "* ]] || REPORT_LOGS+=("$log")
+  done
+  RESULTS+=("geocheck|$status|$duration")
+  render_pngs "${GEOCHECK_LOGS[@]}"
+}
+
 # run_speed <id> <title> <timeout> <primary_cmd> <fallback_cmd>
 run_speed() {
   local id="$1" title="$2" tmo="$3" primary="$4" fallback="$5"
@@ -911,7 +1001,7 @@ run_test_by_id() {
       # не передаёт переменные палитры, поэтому запускаем официальный бинарник.
       local palette='15;0'
       [[ "$THEME" == light ]] && palette='0;15'
-      run_test "$id" "$title" "$tmo" \
+      run_geocheck "$title" "$tmo" \
         "curl -fsSL https://geocheck.ing | CLICOLOR_FORCE=1 COLORTERM=truecolor COLORFGBG='$palette' sh -s -- --runtime binary"
       ;;
     sysbench)    run_sysbench ;;
