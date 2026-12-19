@@ -99,6 +99,23 @@ func TestRenderDrawsFooterAndText(t *testing.T) {
 	}
 }
 
+func TestPromoFooterContent(t *testing.T) {
+	joined := ""
+	flags := map[promoKind]bool{}
+	for _, it := range buildPromo(themes["dark"]) {
+		joined += it.text + "|"
+		flags[it.kind] = true
+	}
+	for _, want := range []string{"Польша", "Нидерланды", "vyrex.co", "промокод", "STEST"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("в промо-подвале нет %q: %q", want, joined)
+		}
+	}
+	if !flags[promoFlagPL] || !flags[promoFlagNL] {
+		t.Fatal("в промо-подвале нет флагов Польши и Нидерландов")
+	}
+}
+
 func TestRenderVersionChangesImage(t *testing.T) {
 	if bytes.Equal(
 		renderBytes(t, "dark", "0.3.21", "текст\n"),

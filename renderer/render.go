@@ -9,9 +9,11 @@ import (
 
 // Размеры в CSS-пикселях, умножаются на масштаб отрисовки.
 const (
-	bodyFontSize   = 16.0
+	bodyFontSize   = 18.0
 	lineHeight     = 1.5
 	footerFontSize = 13.0
+	flagRadius     = 6.0
+	footerGap      = 24.0
 	padX           = 24.0
 	titleBar       = 30.0
 	padTop         = 18.0
@@ -42,9 +44,51 @@ type renderer struct {
 	baseline0, advPx       float64
 	body, foot             *glyphs
 	footerX, footerBase    float64
+	promo                  []promoItem
+	promoW                 float64
 	shadowCX, shadowCY     float64
 	shadowHW, shadowHH     float64
 	shadowR                float64
+}
+
+type promoKind int
+
+const (
+	promoText promoKind = iota
+	promoFlagPL
+	promoFlagNL
+)
+
+type promoItem struct {
+	kind  promoKind
+	text  string
+	color color.RGBA
+	bold  bool
+	gap   float64 // CSS-пиксели после элемента
+}
+
+func buildPromo(t theme) []promoItem {
+	sep := mix(t.footer, t.canvas, 0.55)
+	return []promoItem{
+		{kind: promoFlagPL, gap: 6},
+		{text: "Польша", color: t.footer, gap: 9},
+		{text: "·", color: sep, gap: 9},
+		{kind: promoFlagNL, gap: 6},
+		{text: "Нидерланды", color: t.footer, gap: 10},
+		{text: "·", color: sep, gap: 10},
+		{text: "vyrex.co", color: t.accent, gap: 9},
+		{text: "·", color: sep, gap: 9},
+		{text: "промокод", color: t.footer, gap: 4},
+		{text: "STEST", color: t.accent, bold: true},
+	}
+}
+
+func measureFoot(g *glyphs, s string) float64 {
+	x := 0.0
+	for _, ch := range s {
+		x += float64(g.glyph(ch).adv) / 64
+	}
+	return x
 }
 
 func newRenderer(t theme, rows [][]cell, cols int, scale int, version string) (*renderer, error) {
@@ -74,7 +118,23 @@ func newRenderer(t theme, rows [][]cell, cols int, scale int, version string) (*
 	}
 	r.winL = marginX * s
 	r.winT = marginTop * s
+	r.promo = buildPromo(t)
+	flagW := 2 * (flagRadius + 1) * s
+	r.promoW = 0
+	for _, it := range r.promo {
+		if it.kind == promoText {
+			r.promoW += measureFoot(foot, it.text)
+		} else {
+			r.promoW += flagW
+		}
+		r.promoW += it.gap * s
+	}
+	leftW := measureFoot(foot, ">_ scriptest v"+version)
+	need := leftW + footerGap*s + r.promoW
 	winW := math.Max(minWindowWidth*s, float64(cols)*adv+2*padX*s)
+	if need > winW {
+		winW = need
+	}
 	r.winR = r.winL + winW
 	r.winB = r.winT + (titleBar+padTop+padBottom)*s + float64(len(rows))*r.lh
 	r.textX = r.winL + padX*s
@@ -224,6 +284,10 @@ func (r *renderer) drawWindow(buf []byte, y int) {
 }
 
 func drawDot(buf []byte, cx, cy, radius float64, c color.RGBA, y int) {
+	drawCircle(buf, cx, cy, radius, c, y)
+}
+
+func drawCircle(buf []byte, cx, cy, radius float64, c color.RGBA, y int) {
 	fy := float64(y) + 0.5
 	if math.Abs(fy-cy) > radius+1 {
 		return
@@ -240,6 +304,26 @@ func drawDot(buf []byte, cx, cy, radius float64, c color.RGBA, y int) {
 		}
 		blendAt(buf, x, c, uint32(cov*255+0.5))
 	}
+}
+
+var (
+	flagPolandBands      = []color.RGBA{rgb(0xf4f4f4), rgb(0xdc143c)}
+	flagNetherlandsBands = []color.RGBA{rgb(0xae1c28), rgb(0xf4f4f4), rgb(0x21468b)}
+)
+
+func drawFlag(buf []byte, cx, cy, radius, ring float64, border color.RGBA, bands []color.RGBA, y int) {
+	drawCircle(buf, cx, cy, radius+ring, border, y)
+	fy := float64(y) + 0.5
+	if math.Abs(fy-cy) > radius+1 {
+		return
+	}
+	idx := int((fy - (cy - radius)) / (2 * radius) * float64(len(bands)))
+	if idx < 0 {
+		idx = 0
+	} else if idx >= len(bands) {
+		idx = len(bands) - 1
+	}
+	drawCircle(buf, cx, cy, radius, bands[idx], y)
 }
 
 func (r *renderer) drawText(buf []byte, y int) {
@@ -334,15 +418,38 @@ func (r *renderer) drawFooter(buf []byte, y int) {
 		return
 	}
 	x := r.footerX
-	x = r.drawString(buf, y, x, base, ">_", r.t.accent)
-	r.drawString(buf, y, x, base, " scriptest v"+r.version, r.t.footer)
+	x = r.drawString(buf, y, x, base, ">_", r.t.accent, false)
+	r.drawString(buf, y, x, base, " scriptest v"+r.version, r.t.footer, false)
+
+	x = r.winR - r.promoW
+	cy := r.footerBase - 0.35*footerFontSize*r.scale
+	ring := r.scale
+	flagR := flagRadius * r.scale
+	flagStep := 2 * (flagR + ring)
+	for _, it := range r.promo {
+		switch it.kind {
+		case promoFlagPL:
+			drawFlag(buf, x+flagStep/2, cy, flagR, ring, r.t.border, flagPolandBands, y)
+			x += flagStep
+		case promoFlagNL:
+			drawFlag(buf, x+flagStep/2, cy, flagR, ring, r.t.border, flagNetherlandsBands, y)
+			x += flagStep
+		default:
+			x = r.drawString(buf, y, x, base, it.text, it.color, it.bold)
+		}
+		x += it.gap * r.scale
+	}
 }
 
-func (r *renderer) drawString(buf []byte, y int, x float64, baseline int, s string, c color.RGBA) float64 {
+func (r *renderer) drawString(buf []byte, y int, x float64, baseline int, s string, c color.RGBA, bold bool) float64 {
 	for _, ch := range s {
 		g := r.foot.glyph(ch)
 		if g.mask != nil {
-			drawMask(buf, g, int(math.Round(x))+g.offX, baseline+g.offY, y, c)
+			gx := int(math.Round(x)) + g.offX
+			drawMask(buf, g, gx, baseline+g.offY, y, c)
+			if bold {
+				drawMask(buf, g, gx+1, baseline+g.offY, y, c)
+			}
 		}
 		x += float64(g.adv) / 64
 	}

@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.3.26"
+VERSION="0.3.27"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -452,10 +452,10 @@ ensure_renderer() {
   case "$os/$arch" in
     Linux/x86_64)
       asset=scriptest-render-linux-amd64
-      hash=ae8975f9bbe1754add27a7ba1abaa41d8926b5f00e9907020a7b199a7ecdb536 ;;
+      hash=0e1b25ee2637338d96ecabd14b4e43c1ca735022804adcbbc03cbfadb0907f02 ;;
     Linux/aarch64|Linux/arm64)
       asset=scriptest-render-linux-arm64
-      hash=8cc0046dfc59acc5eb1e088f4dcc2199402fd2a4debd131b267f274b70099d9f ;;
+      hash=65b49f44ac5c9cd6cbee6e8898a2eb4b6383bbf74322e7b63cb291e68fdd6e90 ;;
     *) warn "Нет рендерера для $os/$arch. Оставлю текстовые логи."; return 1 ;;
   esac
   RENDER_DIR="$(mktemp -d)" || return 1
