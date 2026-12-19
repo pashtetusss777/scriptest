@@ -9,9 +9,9 @@ import (
 
 // Размеры в CSS-пикселях, умножаются на масштаб отрисовки.
 const (
-	bodyFontSize   = 14.0
+	bodyFontSize   = 16.0
 	lineHeight     = 1.5
-	footerFontSize = 12.0
+	footerFontSize = 13.0
 	padX           = 24.0
 	titleBar       = 30.0
 	padTop         = 18.0
