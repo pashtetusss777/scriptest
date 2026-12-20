@@ -7,7 +7,7 @@ on:
     inputs:
       tag:
         description: Тег релиза
-        default: renderer-v4
+        default: renderer-v5
         required: true
 
 permissions:

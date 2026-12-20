@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.4.3"
+VERSION="0.4.4"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -482,14 +482,14 @@ ensure_renderer() {
   case "$os/$arch" in
     Linux/x86_64)
       asset=scriptest-render-linux-amd64
-      hash=22ae0744ee9b678c69bb33d684f68dbf79970119a61c8b65857b5bc7fe3aed06 ;;
+      hash=6c4980f07d06916df40818bc13cea9b74ad138356e65a2676c73f01622007711 ;;
     Linux/aarch64|Linux/arm64)
       asset=scriptest-render-linux-arm64
-      hash=7157b0d96bc18727c2b8dffdb39e0dc643b3af604040ec610fee0f2696cad737 ;;
+      hash=310ce2dbecde49cd07fbabda9657dbaeb46db9eeb4dc6f0dd15b01d8ed57b81f ;;
     *) warn "Нет рендерера для $os/$arch. Оставлю текстовые логи."; return 1 ;;
   esac
   RENDER_DIR="$(mktemp -d)" || return 1
-  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v4/$asset"
+  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v5/$asset"
   info "Готовлю рендерер ($os/$arch)..."
   if ! curl -fsSL --retry 1 --max-time 120 "$url" -o "$RENDER_DIR/render"; then
     cleanup_renderer
@@ -1164,8 +1164,12 @@ render_image() {
       return 75
     fi
   fi
-  timeout_run 5 "${RENDER_TIMEOUT:-60}" "$RENDER_BIN" \
-    --theme "$THEME" --version "$VERSION" --output "$output" < "$input"
+  local -a args=(--theme "$THEME" --version "$VERSION" --output "$output")
+  if [[ -n "${SUMMARY_CARD:-}" && -s "$SUMMARY_CARD" ]]; then
+    args=(--summary "${args[@]}")
+    input="$SUMMARY_CARD"
+  fi
+  timeout_run 5 "${RENDER_TIMEOUT:-60}" "$RENDER_BIN" "${args[@]}" < "$input"
 }
 
 render_pngs() {
@@ -1223,7 +1227,7 @@ collect_results() {
 # Пороговые оценки — ориентир по этому прогону. Отсутствующие измерения
 # остаются N/A. Логи разбираются как данные, без выполнения их содержимого.
 write_verdict() {
-  local id st file
+  local card_out="${1:-}" id st file
   local -a logs=("$SYSINFO_FILE") issues=()
   for id in "${SELECTED[@]}"; do
     st="${TEST_STATUSES[$id]:-SKIPPED}"
@@ -1242,14 +1246,22 @@ write_verdict() {
   done
   local IFS=';'
   LC_ALL=C awk -v done="$TESTS_OK/${#SELECTED[@]}" -v elapsed="$(format_duration "$TESTS_ELAPSED")" \
-    -v issues="${issues[*]}" -v theme="$THEME" '
+    -v issues="${issues[*]}" -v theme="$THEME" -v card="$card_out" '
     function color(s,c) {return "\033[" c "m" s "\033[0m"}
     function grade(n) {return n ? color(letter[n],"1;" ink[n]) : color("N/A",dim)}
     function min(a,b) {return a<b ? a : b}
     function high(x,a,b,c,d,e) {return x>=a?6:x>=b?5:x>=c?4:x>=d?3:x>=e?2:1}
     function low(x,a,b,c,d,e) {return x<=a?6:x<=b?5:x<=c?4:x<=d?3:x<=e?2:1}
     function rate(x) {return (x+0)*(x~/[Gg]/?1000:x~/[Kk]/?0.001:1)}
-    function note(g,s) {if(s!="") tips[++nt]=color(g>=4?"✓ ":"× ",g>=4?32:31) s}
+    function note(g,s) {
+      if(s!=""){
+        tips[++nt]=color(g>=4?"✓ ":"× ",g>=4?32:31) s
+        tipKind[nt]=(g>=4?"ok":"bad"); tipRaw[nt]=s
+      }
+    }
+    function addInfoTip(s) {
+      if(s!=""){ tips[++nt]=s; tipKind[nt]="info"; tipRaw[nt]=s }
+    }
     function section(label,g,main,extra) {
       print "  " label "  " grade(g) (!g?"  ":g==6?"   ":"    ") (main!=""?main:color("Нет измерений",dim))
       if(extra!="") print "              " color(extra,dim)
@@ -1284,6 +1296,11 @@ write_verdict() {
     }
     FNR==1 {src=FILENAME; sub(/^.*\//,"",src); sub(/\.txt$/,"",src)}
     {gsub(/\033\[[0-9;]*m/,"")}
+    src=="sysinfo" && index($0, ":") {
+      sk=$0; sub(/[ \t]*:.*/, "", sk)
+      sv=$0; sub(/^[^:]*:[ \t]*/, "", sv)
+      if(sv!="" && sv!="?" && sv!="unknown") sys[sk]=sv
+    }
     src=="sysbench" && /events per second:/ && $NF~/^[0-9.]+$/ {eps=$NF+0}
     src=="steal" && $1=="CPU" && $2=="Steal:" {steal=$3+0; peak=$NF+0; haveSteal=1}
     src=="ram" && $3=="MiB/s" {ram[$1]=$2+0}
@@ -1335,6 +1352,10 @@ write_verdict() {
       geo=$1+0; geoTotal=geo
       for(i=4;i<NF;i+=3) if($(i+1)=="restricted" || $(i+1)=="blocked") geoTotal+=$i
     }
+    src=="rkn" && match($0,/OK:[0-9]+[ \t]+BLOCKED:[0-9]+[ \t]+PARTIAL:[0-9]+[ \t]+Total:[0-9]+/){
+      rs=substr($0,RSTART,RLENGTH); split(rs,rv,/[ \t:]+/)
+      rknOk=rv[2]+0; rknBlk=rv[4]+0; rknPar=rv[6]+0; rknTot=rv[8]+0; haveRkn=1
+    }
     END {
       if(eps){cpu=high(eps,5000,3500,2000,1000,500); cp=sprintf("sysbench  %.0f событий/с",eps)}
       if(core["Single"]){
@@ -1378,16 +1399,18 @@ write_verdict() {
       overall=count?int(sum/count+0.5):0
       if(overall==6 && sum!=6*count) overall=5
       split("Очень низкая|Низкая|Средняя|Хорошая|Отличная|Высшая",qualityNames,/\|/)
-      title=count?qualityNames[overall] " оценка":"Недостаточно данных для оценки"
-      if(count && count<4) title=title " · проверено категорий: " count "/4"
-      else if(ip && (ip<=3 || blocked)) title=title " · есть ограничения по IP"
-      else if(net && net<=3) title=title " · проверьте сеть"
-      else if(cpu && cpu<=3) title=title " · проверьте нагрузку на CPU"
-      else if(disk && disk<=3) title=title " · низкая скорость диска"
-      if(nt<4 && haveSteal && steal<=3) tips[++nt]=sprintf("Средний CPU Steal: %.2f%%",steal)
-      if(!nt && haveSteal) tips[++nt]=cp
-      if(nt<4 && ram["read"]) tips[++nt]=sprintf("RAM: %.0f / %.0f МиБ/с",ram["read"],ram["write"])
-      if(!nt) tips[++nt]="Смотрите результаты отдельных тестов"
+      baseTitle=count?qualityNames[overall] " оценка":"Недостаточно данных для оценки"
+      subTitle=""
+      if(count && count<4) subTitle="проверено категорий: " count "/4"
+      else if(ip && (ip<=3 || blocked)) subTitle="есть ограничения по IP"
+      else if(net && net<=3) subTitle="проверьте сеть"
+      else if(cpu && cpu<=3) subTitle="проверьте нагрузку на CPU"
+      else if(disk && disk<=3) subTitle="низкая скорость диска"
+      title=subTitle?baseTitle " · " subTitle:baseTitle
+      if(nt<4 && haveSteal && steal<=3) addInfoTip(sprintf("Средний CPU Steal: %.2f%%",steal))
+      if(!nt && haveSteal) addInfoTip(cp)
+      if(nt<4 && ram["read"]) addInfoTip(sprintf("RAM: %.0f / %.0f МиБ/с",ram["read"],ram["write"]))
+      if(!nt) addInfoTip("Смотрите результаты отдельных тестов")
       grades="CPU " grade(cpu) "    Диск " grade(disk) "    Сеть " grade(net) "    IP " grade(ip)
       print "  " color("SCRIPTEST","1;34") "  /  Оценка сервера                    Успешно " done "  ·  " elapsed
       print line "\n"
@@ -1401,16 +1424,55 @@ write_verdict() {
       print line
       print "  Итог  " grade(overall) "    " (count?sprintf("Среднее %.2f из 6  ·  N/A не учитывается",sum/count):"Нет оценённых категорий")
       if(issues!=""){n=split(issues,badTests,";"); for(i=1;i<=n;i++) print "  " color(badTests[i],"33")}
+      if(card!=""){
+        hw=""
+        if(sys["CPU"]!=""){
+          cstr=sys["CPU"]; sub(/ [0-9]+-Core Processor/, "", cstr); sub(/ Processor/, "", cstr)
+          hw=cstr
+        }
+        if(sys["RAM"]!="") hw=hw (hw?" · ":"") sys["RAM"] " RAM"
+        if(sys["Disk /"]!="") hw=hw (hw?" · ":"") sys["Disk /"]
+        if(sys["OS"]!="") hw=hw (hw?" · ":"") sys["OS"]
+        if(sys["TCP CC"]!="") hw=hw (hw?" · ":"") toupper(sys["TCP CC"])
+        print "done=" done > card
+        print "elapsed=" elapsed > card
+        if(hw!="") print "hw=" hw > card
+        if(sys["Date"]!="") print "date=" sys["Date"] > card
+        print "overall=" (overall+0) > card
+        print "avg=" sprintf("%.2f", count?sum/count:0) > card
+        print "count=" (count+0) > card
+        print "title=" baseTitle > card
+        if(subTitle!="") print "subtitle=" subTitle > card
+        for(i=1;i<=nt && i<=4;i++) print "tip=" tipKind[i] "\t" tipRaw[i] > card
+        print "cat=CPU\t" (cpu+0) "\t" cp "\t" st > card
+        print "cat=Диск\t" (disk+0) "\t" dp "\t" (dp?"по данным YABS (fio)":"") > card
+        print "cat=Сеть\t" (net+0) "\t" np "\t" nx > card
+        print "cat=IP\t" (ip+0) "\t" iptext "\t" ix > card
+        if(ram["read"] && ram["write"]) print "ram=" sprintf("Чтение %.0f · запись %.0f МиБ/с",ram["read"],ram["write"]) > card
+        if(haveRkn && rknTot>0) print "rkn=" rknOk "\t" rknBlk "\t" rknPar "\t" rknTot > card
+        if(issues!=""){n=split(issues,badTests,";"); for(i=1;i<=n;i++) print "issue=" badTests[i] > card}
+        close(card)
+      }
     }' "${logs[@]}"
 }
 
 make_verdict() {
   collect_results
-  write_verdict > "$OUT/summary.txt" || die "Не удалось записать сводку."
+  local card=""
+  if (( MAKE_PNG )); then
+    card="$(mktemp)" || card=""
+  fi
+  if ! write_verdict "$card" > "$OUT/summary.txt"; then
+    [ -z "$card" ] || rm -f -- "$card"
+    die "Не удалось записать сводку."
+  fi
   REPORT_LOGS=(summary.txt "${REPORT_LOGS[@]}")
   local -a previous=("${REPORT_IMAGES[@]}")
   REPORT_IMAGES=()
+  SUMMARY_CARD="$card"
   render_pngs summary.txt
+  SUMMARY_CARD=""
+  [ -z "$card" ] || rm -f -- "$card"
   REPORT_IMAGES+=("${previous[@]}")
   info "Успешно: $TESTS_OK/${#SELECTED[@]} · время тестов: $(format_duration "$TESTS_ELAPSED")"
 }

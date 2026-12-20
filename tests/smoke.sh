@@ -504,10 +504,12 @@ ensure_renderer && [[ -x "$RENDER_BIN" ]] || die "Не удалось подго
   SYSINFO_FILE="$OUT/sysinfo.txt"
   echo 'test system' > "$SYSINFO_FILE"
   MAKE_PNG=0
-  SELECTED=(yabs ipcheck speed-world)
-  RESULTS=('yabs|OK|00:00:20' 'ipcheck|OK|00:00:09' 'speed-world|FAILED|00:00:01' 'speed-world-fallback|OK|00:00:05')
+  SELECTED=(yabs ipcheck speed-world rkn)
+  RESULTS=('yabs|OK|00:00:20' 'ipcheck|OK|00:00:09' 'speed-world|FAILED|00:00:01' 'speed-world-fallback|OK|00:00:05' 'rkn|OK|00:00:12')
+  printf 'CPU      : AMD EPYC 9654 96-Core Processor (2 vCPU)\nRAM      : 4 GB\nDisk /   : 80G\nOS       : Ubuntu 24.04\nTCP CC   : bbr\n' > "$SYSINFO_FILE"
   printf 'Status: Yes Block Yes\nDNSBL database: Blacklisted 2\n[scriptest] OK · 00:00:09\n' > "$OUT/ipcheck-v4.txt"
   printf 'no speed data\n' > "$OUT/speed-world-fallback.txt"
+  printf '\033[32mOK:26\033[0m  \033[31mBLOCKED:2\033[0m  \033[33mPARTIAL:1\033[0m  Total:29\n' > "$OUT/rkn.txt"
   cat > "$OUT/yabs.txt" <<'LOG'
 Block Size | 4k            (IOPS) | 64k           (IOPS)
 Read       | 405.41 MB/s (101.3k) | 407.96 MB/s   (6.3k)
@@ -520,11 +522,15 @@ Single Core     | 4499
 Multi Core      | 13590
 LOG
   make_verdict
-  [[ "$TESTS_OK" == 3 && ! -e "$OUT/summary.png" ]] || exit 1
+  [[ "$TESTS_OK" == 4 && ! -e "$OUT/summary.png" ]] || exit 1
   grep -qF '101300 / 101600 IOPS' "$OUT/summary.txt" &&
     grep -qF '↓ 900.0  ↑ 1610.0' "$OUT/summary.txt" &&
     grep -qF 'пройдено 2 из 3' "$OUT/summary.txt" &&
     grep -qF 'GB4  4499 / 13590' "$OUT/summary.txt" || exit 1
+  card_check="$scratch/summary.card"
+  write_verdict "$card_check" >/dev/null
+  grep -qF 'hw=AMD EPYC 9654 (2 vCPU) · 4 GB RAM · 80G · Ubuntu 24.04 · BBR' "$card_check" &&
+    grep -qF $'rkn=26\t2\t1\t29' "$card_check" || exit 1
   RESULTS=('yabs|FAILED|00:00:20' 'ipcheck|SKIPPED|—' 'speed-world|FAILED|00:00:01')
   collect_results
   write_verdict | grep -qF 'Недостаточно данных'
