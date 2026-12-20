@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.5.5"
+VERSION="0.5.6"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -2826,10 +2826,55 @@ BANNER
   printf '  %b─────────────────────────────────────────────────%b\n' "${C_DIM}" "${C_RESET}"
 }
 
+clean_input() {
+  LC_ALL=C awk '
+    BEGIN { bs = sprintf("%c", 8); del = sprintf("%c", 127) }
+    {
+      s = $0
+      gsub(/\r/, "", s)
+      gsub(/\033\[[0-9;]*[A-Za-z~]/, "", s)
+      # Убираем битые байты UTF-8 (например 0xD0 после Backspace без stty iutf8), U+FFFD и сырые BS/DEL.
+      out = ""; L = length(s); i = 1
+      while (i <= L) {
+        c = substr(s, i, 1)
+        if (c == bs || c == del) {
+          j = length(out)
+          while (j > 0) { b = substr(out, j, 1); if (b < "\200" || b > "\277") break; j-- }
+          if (j > 0) j--
+          out = substr(out, 1, j)
+          i++; continue
+        }
+        if (c < "\040") { i++; continue }
+        if (c < "\200") { out = out c; i++; continue }
+        if (c >= "\302" && c <= "\337" && i + 1 <= L) {
+          c2 = substr(s, i + 1, 1)
+          if (c2 >= "\200" && c2 <= "\277") { out = out c c2; i += 2; continue }
+        }
+        if (c >= "\340" && c <= "\357" && i + 2 <= L) {
+          c2 = substr(s, i + 1, 1); c3 = substr(s, i + 2, 1)
+          if (c2 >= "\200" && c2 <= "\277" && c3 >= "\200" && c3 <= "\277") {
+            if (!(c == "\357" && c2 == "\277" && c3 == "\275")) out = out c c2 c3
+            i += 3; continue
+          }
+        }
+        if (c >= "\360" && c <= "\364" && i + 3 <= L) {
+          c2 = substr(s, i + 1, 1); c3 = substr(s, i + 2, 1); c4 = substr(s, i + 3, 1)
+          if (c2 >= "\200" && c2 <= "\277" && c3 >= "\200" && c3 <= "\277" && c4 >= "\200" && c4 <= "\277") {
+            out = out c c2 c3 c4; i += 4; continue
+          }
+        }
+        i++
+      }
+      sub(/^[ \t]+/, "", out); sub(/[ \t]+$/, "", out)
+      printf "%s", out
+    }' <<< "$1"
+}
+
 confirm() {
   local answer
   printf '%s [y/N]: ' "$1"
   read -r answer || return 1
+  answer="$(clean_input "$answer")"
   case "$answer" in y|Y|yes|Yes|д|Д|да|Да) return 0 ;; *) return 1 ;; esac
 }
 
@@ -2863,6 +2908,7 @@ utilities_menu() {
     printf '  2) Отключить IPv6 (сейчас: %s)\n' "$ipv6"
     printf '  0) Назад\n\n  ▸ Выбор: '
     read -r choice || return
+    choice="$(clean_input "$choice")"
     case "$choice" in
       1)
         if (( bbr_on )); then
@@ -2882,6 +2928,8 @@ utilities_menu() {
 
 menu() {
   local notice=""
+  # Включаем iutf8 на TTY, чтобы Backspace стирал русские буквы целиком, а не по одному байту.
+  [ -t 0 ] && stty iutf8 2>/dev/null || true
   while true; do
     clear_screen
     print_banner
@@ -2928,6 +2976,7 @@ menu() {
     printf '  %b▸%b Номера через запятую или пункт меню: ' "${C_INFO}" "${C_RESET}"
     local choice
     read -r choice || return 1
+    choice="$(clean_input "$choice")"
     case "$choice" in
       q|Q) clear_screen; info "Выход."; exit 0 ;;
       0|s|S) MAKE_PNG=$((1 - MAKE_PNG)) ;;
@@ -2952,7 +3001,7 @@ menu() {
         IFS=',' read -r -a picked <<< "$choice"
         local -a mapped=()
         for item in "${picked[@]}"; do
-          n="$(echo "$item" | tr -d ' ')"
+          n="$(printf '%s' "$item" | tr -d ' \t')"
           if [[ "$n" =~ ^[0-9]+$ ]] && (( 10#$n >= 1 && 10#$n <= ${#TESTS[@]} )); then
             mapped+=("${TESTS[$((10#$n - 1))]%%|*}")
           else

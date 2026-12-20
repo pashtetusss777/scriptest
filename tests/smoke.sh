@@ -51,6 +51,15 @@ bash scriptest.sh --banner | grep -qF "scriptest v$VERSION" || die "Нет ба�
   out="$(choose_tests <<< $'99\n1' 2>&1)"
   [[ "$out" == *'Некорректный номер: 99'* ]]
 ) || die "Ошибка неверного номера в меню не отображается после перерисовки."
+(
+  # Битый UTF-8 байт (0xD0 после Backspace без stty iutf8), U+FFFD, сырой DEL и стрелки.
+  choose_tests <<< $'12\xd0' >/dev/null
+  [[ "${SELECTED[*]}" == net-quality ]] || exit 1
+  choose_tests <<< $'12\xef\xbf\xbd' >/dev/null
+  [[ "${SELECTED[*]}" == net-quality ]] || exit 1
+  choose_tests <<< $'123\x7f\033[D' >/dev/null
+  [[ "${SELECTED[*]}" == net-quality ]]
+) || die "Меню не очистило битый UTF-8 / Backspace / стрелки во вводе."
 
 scratch="$(mktemp -d)" || exit 1
 trap 'rm -rf -- "$scratch"' EXIT
