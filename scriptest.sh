@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.5.3"
+VERSION="0.5.4"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -90,6 +90,7 @@ show_live() {
 # Настройки по умолчанию (меняются флагами)
 # ----------------------------------------------------------------------------
 THEME="dark"           # dark | light
+HIDE_IP=0              # 1 — скрывать IP-адреса в выводе, логах и PNG
 MAKE_PNG=1
 MAKE_ZIP=1
 STRICT=0
@@ -107,7 +108,8 @@ RENDER_DIR=""
 ACTIVE_LOG=""
 ZIP_TMP_DIR=""
 RUN_ELAPSED=""
-declare -a REPORT_LOGS=() REPORT_IMAGES=()
+declare -a REPORT_LOGS=() REPORT_IMAGES=() SELECTED=()
+TESTS_OK=0
 
 # ----------------------------------------------------------------------------
 # Тесты: id|name — description|timeout
@@ -161,6 +163,7 @@ scriptest v$VERSION — мульти-тест VPS / VDS / Dedicated
   -s, --skip <ids>       пропустить указанные тесты
   -l, --list             показать список тестов и выйти
   -t, --theme <name>     тема скриншотов: dark (по умолчанию) | light
+      --hide-ip          режим анонимности: скрыть IP-адреса в логах и PNG
       --no-png           не генерировать скриншоты
       --no-zip           не собирать zip-архив
       --workdir <dir>    рабочая папка для результатов
@@ -187,6 +190,7 @@ parse_flags() {
       -s|--skip)    need_arg "$@"; SKIP="$2"; shift 2 ;;
       -l|--list)    list_tests; exit 0 ;;
       -t|--theme)   need_arg "$@"; THEME="$2"; shift 2 ;;
+      --hide-ip|--anon) HIDE_IP=1; shift ;;
       --no-png)     MAKE_PNG=0; shift ;;
       --no-zip)     MAKE_ZIP=0; shift ;;
       --workdir)    need_arg "$@"; OUT="$2"; shift 2 ;;
@@ -728,9 +732,13 @@ setup_workdir() {
   [ -n "$ram_gb" ] || ram_gb="?"
   disk="$(df -Ph / 2>/dev/null | awk 'NR==2{print $2}')"
   [ -n "$disk" ] || disk="?"
-  ip="$(curl -4 -fs --connect-timeout 3 --max-time 5 https://ifconfig.me 2>/dev/null ||
-        curl -4 -fs --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null ||
-        curl -fs --connect-timeout 3 --max-time 5 https://ifconfig.me 2>/dev/null || echo 'unknown')"
+  if (( HIDE_IP )); then
+    ip="***.***.***.***"
+  else
+    ip="$(curl -4 -fs --connect-timeout 3 --max-time 5 https://ifconfig.me 2>/dev/null ||
+          curl -4 -fs --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null ||
+          curl -fs --connect-timeout 3 --max-time 5 https://ifconfig.me 2>/dev/null || echo 'unknown')"
+  fi
   kernel="$(uname -r)"
   virt="$(systemd-detect-virt 2>/dev/null)" || true
   [ -n "$virt" ] || virt="?"
@@ -766,10 +774,57 @@ sanitize_stream() {
   # C0-символы (кроме \n, \t и ESC=033) убирает tr: не полагаемся на то,
   # понимает ли awk \r, \010 и прочие escape в регулярках (у mawk с этим беда).
   tr -d '\000-\006\013\014\016-\032\034-\037\177' |
-  awk '
+  awk -v hide_ip="${HIDE_IP:-0}" '
   BEGIN {
     esc = sprintf("%c", 27); cr = sprintf("%c", 13); bs = sprintf("%c", 8)
     nb = 0; cur = ""
+  }
+  function mask_ipv4(s,   out, tok, head, full, pre, post, a, ok, j, n) {
+    out = ""
+    while (match(s, /[0-9]+\.[0-9]+\.[0-9]+\.([0-9]+|\*)/)) {
+      tok = substr(s, RSTART, RLENGTH)
+      head = substr(s, 1, RSTART - 1)
+      full = out head
+      pre = (length(full) > 0 ? substr(full, length(full), 1) : "")
+      post = substr(s, RSTART + RLENGTH, 1)
+      ok = (pre !~ /[0-9.]/ && post !~ /[0-9.]/)
+      if (ok && tok != "127.0.0.1" && tok != "1.1.1.1" && tok != "8.8.8.8" && tok != "8.8.4.4" && tok != "9.9.9.9") {
+        n = split(tok, a, ".")
+        if (n == 4) {
+          for (j = 1; j <= 3; j++) if (length(a[j]) > 3 || a[j] + 0 > 255) ok = 0
+          if (a[4] != "*" && (length(a[4]) > 3 || a[4] + 0 > 255)) ok = 0
+        } else ok = 0
+      } else ok = 0
+      out = full (ok ? "***.***.***.***" : tok)
+      s = substr(s, RSTART + RLENGTH)
+    }
+    return out s
+  }
+  function mask_ipv6(s,   out, tok, head, full, pre, post, a, n, j, ok, colons, hasHex) {
+    out = ""
+    while (match(s, /[0-9a-fA-F:]+(\*)?/)) {
+      tok = substr(s, RSTART, RLENGTH)
+      head = substr(s, 1, RSTART - 1)
+      full = out head
+      pre = (length(full) > 0 ? substr(full, length(full), 1) : "")
+      if (pre == "m" && full ~ /\033\[[0-9;]*m$/) pre = ""
+      post = substr(s, RSTART + RLENGTH, 1)
+      ok = 0
+      if (index(tok, ":") > 0 && pre !~ /[0-9a-zA-Z.:]/ && post !~ /[0-9a-zA-Z.:]/ && tok != "::1" && tok != "::") {
+        hasHex = (tok ~ /[0-9a-fA-F]/)
+        colons = gsub(/:/, ":", tok)
+        if (hasHex && (index(tok, "::") > 0 || colons >= 3)) {
+          n = split(tok, a, ":")
+          ok = 1
+          for (j = 1; j <= n; j++) {
+            if (length(a[j]) > 4 && a[j] != "*") ok = 0
+          }
+        }
+      }
+      out = full (ok ? "****::****" : tok)
+      s = substr(s, RSTART + RLENGTH)
+    }
+    return out s
   }
   # Удаляет один видимый UTF-8 символ в конце строки, сохраняя хвостовые SGR-коды.
   function drop_char(s,   tail, i, b) {
@@ -849,7 +904,11 @@ sanitize_stream() {
     cur = ""
   }
   END {
-    for (i = 1; i <= nb; i++) { gsub(/\007/, "", buf[i]); print buf[i] }
+    for (i = 1; i <= nb; i++) {
+      gsub(/\007/, "", buf[i])
+      if (hide_ip) buf[i] = mask_ipv6(mask_ipv4(buf[i]))
+      print buf[i]
+    }
   }'
 }
 
@@ -1844,9 +1903,9 @@ bench_quality() {
         netG = qGrade
       }
 
-      # Фирменная безрамочная шапка scriptest.
-      hdrL = color("[scriptest]", acc) " " color("//", dim) " " color("КАЧЕСТВО СЕТИ", htitle)
-      hdrR = color("ОЦЕНКА ", dim) color((netG ? letter[netG] : "—"), "1;" ink[netG]) "  " pips(netG)
+      # Фирменная безрамочная шапка scriptest (строчный стиль).
+      hdrL = color("[scriptest]", acc) " " color("//", dim) " " color("качество сети", htitle)
+      hdrR = color("оценка ", dim) color((netG ? letter[netG] : "—"), "1;" ink[netG]) "  " pips(netG)
       gap = W - vislen(hdrL) - vislen(hdrR)
       if (gap < 2) gap = 2
       print "  " hdrL rep(" ", gap) hdrR
@@ -1857,17 +1916,17 @@ bench_quality() {
       scaleMbps = (bestDl > 2500 || bestUl > 2500 ? 10000 : bestDl > 1100 || bestUl > 1100 ? 2500 : 1000)
       if (bestDl > 0) {
         dlC = (bestDl >= 500 ? okC : bestDl >= 150 ? cyanC : warnC)
-        print "  " color("▍", dlC) " " padR(color("ЗАГРУЗКА", dim), 12) \
-          padL(color(sprintf("%.0f Мбит/с", bestDl), bright), 11) "   " \
+        print "  " color("▍", dlC) " " padR(color("загрузка", dim), 12) \
+          padL(color(sprintf("%.0f мбит/с", bestDl), bright), 11) "   " \
           bar(bestDl / scaleMbps, "dl") "   " color(bestDlCity " · лучший узел", dim)
       } else {
-        print "  " color("▍", dim) " " padR(color("ЗАГРУЗКА", dim), 12) \
+        print "  " color("▍", dim) " " padR(color("загрузка", dim), 12) \
           padL(color("—", dim), 11) "   " bar(0, "dl") "   " color("не измерялась", dim)
       }
       if (bestUl > 0) {
         ulC = (bestUl >= 500 ? violC : bestUl >= 150 ? skyC : warnC)
-        print "  " color("▍", ulC) " " padR(color("ОТДАЧА", dim), 12) \
-          padL(color(sprintf("%.0f Мбит/с", bestUl), bright), 11) "   " \
+        print "  " color("▍", ulC) " " padR(color("отдача", dim), 12) \
+          padL(color(sprintf("%.0f мбит/с", bestUl), bright), 11) "   " \
           bar(bestUl / scaleMbps, "ul") "   " color(bestUlTag " · 4 потока", dim)
       }
       if (bloat != "") {
@@ -1876,19 +1935,19 @@ bench_quality() {
         blC = (bl <= 30 ? okC : bl <= 80 ? warnC : badC)
         blPct = (bl <= 150 ? bl / 150.0 : 1.0)
         if (blPct < 0.08) blPct = 0.08
-        print "  " color("▍", blC) " " padR(color("БУФЕРБЛОАТ", dim), 12) \
+        print "  " color("▍", blC) " " padR(color("буферблоат", dim), 12) \
           padL(color(sprintf("+%.0f мс", bl), "1;" blC), 11) "   " \
           bar(blPct, "bl") "   " color("класс " letter[blG] " · под нагрузкой", dim)
       }
       pingDesc = sprintf("%s · джиттер %.2f мс · потери %.1f%% · узлов %d/%d", bestCity, repJit, maxLoss, n, total)
-      print "  " color("▍", bestRtt<=40 ? okC : bestRtt<=120 ? warnC : badC) " " padR(color("ЛУЧШИЙ ПИНГ", dim), 12) \
+      print "  " color("▍", bestRtt<=40 ? okC : bestRtt<=120 ? warnC : badC) " " padR(color("лучший пинг", dim), 12) \
         padL(color(fmtMs(bestRtt), bright), 11) "   " color(viscut(pingDesc, W - 28), dim)
 
       print ""
       print "  " color(rep("─", W), rule)
-      print "  " color("   " padR("УЗЕЛ", 24) "  " padL("ПИНГ", 8) "  " \
-        padR("РАЗБРОС", 10) "  " padL("ДЖИТТЕР", 7) "  " padL("ПОТЕРИ", 6) "  " \
-        padL("↓ Мбит", 6) "  " padL("↑ Мбит", 6), dim)
+      print "  " color("   " padR("узел", 24) "  " padL("пинг", 8) "  " \
+        padR("разброс", 10) "  " padL("джиттер", 7) "  " padL("потери", 6) "  " \
+        padL("↓ мбит", 6) "  " padL("↑ мбит", 6), dim)
 
       for (i = 1; i <= n; i++) {
         nameMax = 23 - vislen(tag[i])
@@ -1919,7 +1978,7 @@ bench_quality() {
         naStr = ""
         for (i = 1; i <= na && i <= 4; i++) naStr = naStr (naStr ? ", " : "") naCity[i]
         if (na > 4) naStr = naStr " (+" (na - 4) ")"
-        print "  " color("Недоступны: " naStr, dim)
+        print "  " color("недоступны: " naStr, dim)
       }
 
       print ""
@@ -1930,9 +1989,9 @@ bench_quality() {
       if (lossCount > 0) {
         print "  " color(sprintf("! потери ≥2%% на %d узл. (макс. %.0f%% · %s)", lossCount, maxLoss, lossCity), warnC)
       }
-      print "  " sprintf("Мин. RTT %.2f мс (%s) · джиттер %.2f мс · потери %.1f%% · узлов %d/%d", \
+      print "  " sprintf("мин. rtt %.2f мс (%s) · джиттер %.2f мс · потери %.1f%% · узлов %d/%d", \
           bestRtt, bestCity, repJit, maxLoss, n, total)
-      print "  " color((usedTcp ? "ICMP/TCP" : "ICMP 10 пак.") " · 4 потока HTTPS · разброс = отклонение от мин. RTT", dim)
+      print "  " color((usedTcp ? "icmp/tcp" : "icmp 10 пак.") " · 4 потока https · разброс = отклонение от мин. rtt", dim)
     }'
   local awk_rc=$?
   rm -rf -- "$dir"
@@ -2277,18 +2336,18 @@ write_verdict() {
       ram[rv[1]] = rv[2] + 0
     }
     src=="net-quality" {
-      if ($0 ~ /ЗАГРУЗКА/ && match($0, /[0-9.]+ Мбит\/с/)) {
+      if ($0 ~ /(загрузка|ЗАГРУЗКА)/ && match($0, /[0-9.]+ (Мбит|мбит)\/с/)) {
         x = substr($0, RSTART, RLENGTH)+0; if (x > nqDown) nqDown = x
       }
-      if ($0 ~ /ОТДАЧА/ && match($0, /[0-9.]+ Мбит\/с/)) {
+      if ($0 ~ /(отдача|ОТДАЧА)/ && match($0, /[0-9.]+ (Мбит|мбит)\/с/)) {
         x = substr($0, RSTART, RLENGTH)+0; if (x > nqUp) nqUp = x
       }
-      if ($0 ~ /БУФЕРБЛОАТ/ && match($0, /\+[0-9.]+ мс/)) {
+      if ($0 ~ /(буферблоат|БУФЕРБЛОАТ)/ && match($0, /\+[0-9.]+ мс/)) {
         bloat = substr($0, RSTART+1, RLENGTH-1)+0; haveBloat = 1
       }
-      if (match($0, /Мин\. RTT [0-9.]+ мс \([^)]+\) · джиттер [0-9.]+ мс · потери [0-9.]+%/)) {
+      if (match($0, /(мин\. rtt|Мин\. RTT) [0-9.]+ мс \([^)]+\) · джиттер [0-9.]+ мс · потери [0-9.]+%/)) {
         line0 = substr($0, RSTART)
-        if (match(line0, /Мин\. RTT [0-9.]+/)) { tmp = substr(line0, RSTART, RLENGTH); sub(/^.* /, "", tmp); rtt = tmp + 0 }
+        if (match(line0, /(мин\. rtt|Мин\. RTT) [0-9.]+/)) { tmp = substr(line0, RSTART, RLENGTH); sub(/^.* /, "", tmp); rtt = tmp + 0 }
         if (match(line0, /\([^)]+\)/)) city = substr(line0, RSTART+1, RLENGTH-2)
         if (match(line0, /джиттер [0-9.]+/)) { tmp = substr(line0, RSTART, RLENGTH); sub(/^.* /, "", tmp); jitter = tmp + 0 }
         if (match(line0, /потери [0-9.]+/)) { tmp = substr(line0, RSTART, RLENGTH); sub(/^.* /, "", tmp); loss = tmp + 0 }
@@ -2677,14 +2736,21 @@ make_zip() {
   ZIP_TMP_DIR=""
   archive="$dir/$name"
   LAST_ARCHIVE="$archive"
-  ok "Скрипт успешно завершен через $(format_duration "${RUN_ELAPSED:-${TESTS_ELAPSED:-0}}"). Файл со скриншотами лежит в $archive"
+  local dur
+  dur="$(format_duration "${RUN_ELAPSED:-${TESTS_ELAPSED:-0}}")"
   if expected="$(printf '%s\n' "${REPORT_LOGS[@]/%.txt/.png}" | sort)" &&
      [[ "$(printf '%s\n' "$entries" | sort)" == "$expected" ]]; then
     for file in summary.md "${REPORT_LOGS[@]}" "${REPORT_IMAGES[@]}"; do
       rm -f -- "$OUT/$file" || return 1
     done
     if (( OUT_CREATED )); then rmdir -- "$OUT" || warn "В $OUT остались файлы."; fi
+    if (( ${#SELECTED[@]} > 0 && TESTS_OK < ${#SELECTED[@]} )); then
+      printf '%s\n' "${C_ERR}Скрипт завершен с ошибкой через ${dur}. Файл со скриншотами лежит в ${archive} ✗${C_RESET}"
+    else
+      printf '%s\n' "${C_OK}Скрипт успешно завершен через ${dur}. Файл со скриншотами лежит в ${archive} ✓${C_RESET}"
+    fi
   else
+    printf '%s\n' "${C_ERR}Скрипт завершен с ошибкой через ${dur}. Файл со скриншотами лежит в ${archive} ✗${C_RESET}"
     warn "Не все PNG созданы. Исходники оставлены в $OUT."
     return 1
   fi
@@ -2697,7 +2763,11 @@ print_banner() {
   local ver="v$VERSION"
   local host ip os
   host="$(hostname 2>/dev/null || echo '?')"
-  IFS=' ' read -r _ _ ip _ <<< "${SSH_CONNECTION:-}"
+  if (( HIDE_IP )); then
+    ip="[скрыт]"
+  else
+    IFS=' ' read -r _ _ ip _ <<< "${SSH_CONNECTION:-}"
+  fi
   os="$(os_name)"
   cat <<'BANNER'
 
@@ -2798,6 +2868,12 @@ menu() {
     (( MAKE_ZIP )) || screenshots="Скриншоты (без ZIP)"
     if (( MAKE_PNG )); then state="ВКЛ"; state_color="$C_OK"; fi
     printf '  %b 0)%b %s: [%b%s%b]\n' "$C_BOLD" "$C_RESET" "$screenshots" "$state_color" "$state" "$C_RESET"
+    local theme_label="ЧЁРНАЯ" theme_color="$C_DIM"
+    if [[ "$THEME" == light ]]; then theme_label="БЕЛАЯ"; theme_color="${C_WHITE}${C_BOLD}"; fi
+    printf '  %b c)%b Тема скриншотов: [%b%s%b]\n' "$C_BOLD" "$C_RESET" "$theme_color" "$theme_label" "$C_RESET"
+    local anon_state="ВЫКЛ" anon_color="$C_ERR"
+    if (( HIDE_IP )); then anon_state="ВКЛ"; anon_color="$C_OK"; fi
+    printf '  %b p)%b Анонимность (скрыть IP): [%b%s%b]\n' "$C_BOLD" "$C_RESET" "$anon_color" "$anon_state" "$C_RESET"
     printf '  %b u)%b Утилиты (BBR, IPv6)\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b q)%b Выход\n' "${C_BOLD}" "${C_RESET}"
     echo
@@ -2815,6 +2891,8 @@ menu() {
     case "$choice" in
       q|Q) clear_screen; info "Выход."; exit 0 ;;
       0|s|S) MAKE_PNG=$((1 - MAKE_PNG)) ;;
+      c|C) if [[ "$THEME" == dark ]]; then THEME=light; else THEME=dark; fi ;;
+      p|P) HIDE_IP=$((1 - HIDE_IP)) ;;
       u|U) utilities_menu ;;
       f|F) ONLY="$QUICK_TESTS" select_tests; return ;;
       t|T) ONLY="$TELEGRAM_TESTS" select_tests; return ;;
@@ -2951,15 +3029,21 @@ main() {
     (( interactive )) || return "$report_status"
     local run_dur
     run_dur="$(format_duration "$RUN_ELAPSED")"
-    if (( zip_status )); then
-      last_report="ZIP неполный · файлы отчёта: $OUT"
-    elif [[ -n "${LAST_ARCHIVE:-}" ]]; then
-      last_report="Скрипт успешно завершен через $run_dur. Файл со скриншотами лежит в $LAST_ARCHIVE"
+    if (( zip_status == 0 && TESTS_OK == TEST_TOTAL )); then
+      if [[ -n "${LAST_ARCHIVE:-}" ]]; then
+        last_report="${C_OK}Скрипт успешно завершен через ${run_dur}. Файл со скриншотами лежит в ${LAST_ARCHIVE} ✓${C_RESET}"
+      else
+        last_report="${C_OK}Скрипт успешно завершен через ${run_dur}. Файлы отчёта лежат в ${OUT} ✓${C_RESET}"
+      fi
     else
-      last_report="Успешно: $TESTS_OK/$TEST_TOTAL · $OUT"
+      if [[ -n "${LAST_ARCHIVE:-}" && "$zip_status" -eq 0 ]]; then
+        last_report="${C_ERR}Скрипт завершен с ошибкой (${TESTS_OK}/${TEST_TOTAL}) через ${run_dur}. Файл со скриншотами лежит в ${LAST_ARCHIVE} ✗${C_RESET}"
+      else
+        last_report="${C_ERR}Скрипт завершен с ошибкой (${TESTS_OK}/${TEST_TOTAL}) через ${run_dur}. Файлы отчёта: ${OUT} ✗${C_RESET}"
+      fi
     fi
     if (( ! MAKE_PNG )); then
-      ok "Скрипт успешно завершен через $run_dur. Файлы отчёта лежат в $OUT"
+      printf '\n  %s\n' "$last_report"
       printf '\n  %bEnter%b — перейти в главное меню · %bCtrl+C%b — выйти из скрипта: ' \
         "${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
       read -r _ || exit 0

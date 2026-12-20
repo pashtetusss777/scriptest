@@ -86,8 +86,9 @@ printf '1\n\n13\n\nq\n' | TERM=xterm-256color timeout 12 script -qec 'bash "$TMP
   grep -qF $'\033[3J\033[2J\033[H' "$scratch/rounds.log" &&
   grep -qF 'перейти в главное меню' "$scratch/rounds.log" &&
   grep -qF 'Скрипт успешно завершен через ' "$scratch/rounds.log" &&
+  grep -qF '✓' "$scratch/rounds.log" &&
   grep -qF sample "$scratch"/rounds/scriptest-*/rkn.txt &&
-  grep -qF "Успешно: 1/1 · $scratch/rounds" "$scratch/rounds.log" ||
+  grep -qF "$scratch/rounds" "$scratch/rounds.log" ||
   die "Повторный прогон из меню без скриншотов потерял паузу, отчёт или путь к нему."
 # Без скриншотов на паузе Ctrl+C должен завершать скрипт без возврата в меню.
 cat > "$scratch/nopng-int.sh" <<'SH'
@@ -120,8 +121,17 @@ SH
   choose_tests <<< $'s\n9' >/dev/null
   [[ $MAKE_PNG == 0 ]] || exit 1
   choose_tests <<< $'S\n9' >/dev/null
-  [[ $MAKE_PNG == 1 && $MAKE_ZIP == 1 ]]
-) || die "Не работает переключатель скриншотов в меню."
+  [[ $MAKE_PNG == 1 && $MAKE_ZIP == 1 ]] || exit 1
+  # Переключатели темы (c) и анонимности (p) в меню + флаг --hide-ip.
+  choose_tests <<< $'c\np\n9' > "$scratch/toggle-cp"
+  [[ "$THEME" == light && $HIDE_IP == 1 ]] || exit 1
+  grep -qF 'БЕЛАЯ' "$scratch/toggle-cp" && grep -qF 'Анонимность' "$scratch/toggle-cp" &&
+    grep -qF 'IP: [скрыт]' "$scratch/toggle-cp" || exit 1
+  choose_tests <<< $'c\np\n9' >/dev/null
+  [[ "$THEME" == dark && $HIDE_IP == 0 ]] || exit 1
+  parse_flags --hide-ip
+  [[ $HIDE_IP == 1 ]]
+) || die "Не работают переключатели скриншотов, темы или анонимности в меню."
 if setsid --wait bash < scriptest.sh > "$scratch/headless" 2>&1; then die "Меню запустилось без терминала."; fi
 grep -Fq 'Нет терминала.' "$scratch/headless" || die "Не обработано отсутствие терминала."
 OUT="$scratch/отчёт с пробелами"
@@ -508,6 +518,19 @@ timeout 5 bash -c 'source ./scriptest.sh; printf "DROP\n\033[999999999AOK_FAST\n
   die "sanitize_stream неверно обработал CSI A или backspace через буфер/SGR."
 [[ "$(status_from_rc 143 "$scratch/sanitized.txt")" == TIMEOUT ]] ||
   die "Код 143 (BusyBox timeout) не распознан как TIMEOUT."
+# Режим анонимности: скрывает публичные IPv4/IPv6 (в т.ч. цветные), но не трогает время, версии и DNS.
+(
+  HIDE_IP=1
+  masked="$(printf 'IP: 95.214.52.224 part 95.214.52.*\n\033[36m2001:db8::1\033[0m full 2001:0db8:85a3:0000:0000:8a2e:0370:7334\nkeep 00:01:24 1.1.1.1 8.8.8.8 127.0.0.1 v0.5.4 foo::bar\n' | sanitize_stream)"
+  ! grep -qE '95\.214\.52|2001:db8|2001:0db8' <<< "$masked" &&
+    grep -qF '***.***.***.***' <<< "$masked" &&
+    grep -qF $'\033[36m****::****\033[0m' <<< "$masked" &&
+    grep -qF 'keep 00:01:24 1.1.1.1 8.8.8.8 127.0.0.1 v0.5.4 foo::bar' <<< "$masked" || exit 1
+  OUT="$scratch/anon-out"
+  curl() { die "При HIDE_IP=1 setup_workdir не должен дёргать внешний IP."; }
+  setup_workdir >/dev/null
+  grep -qxF 'IP       : ***.***.***.***' "$OUT/sysinfo.txt"
+) || die "Режим анонимности (HIDE_IP) не скрыл IP или испортил обычные данные."
 printf '%s\n' 'if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then' |
   sed 's/-t 1 \&\& //' | grep -qF 'if [[ -z "${NO_COLOR:-}" ]]; then' ||
   die "ipregion: принудительный цвет не применяется."
@@ -548,7 +571,7 @@ ensure_renderer && [[ -x "$RENDER_BIN" ]] || die "Не удалось подго
   make_verdict
   [[ "$TESTS_OK" == 3 && "${TEST_STATUSES[net-quality]}" == PARTIAL ]] || exit 1
   grep -qF 'CPU Steal: 2.00%' "$OUT/steal.txt" || exit 1
-  grep -qF 'Мин. RTT 5.00 мс' "$OUT/net-quality.txt" &&
+  grep -qF 'мин. rtt 5.00 мс' "$OUT/net-quality.txt" &&
     grep -qF 'джиттер 2.00 мс · потери 0.0% · узлов 13/14' "$OUT/net-quality.txt" || exit 1
   grep -qF 'Чтение 8523 МиБ/с' "$OUT/summary.txt" || exit 1
   grep -qF 'категорий: 2/4' "$OUT/summary.txt" || exit 1
@@ -556,9 +579,10 @@ ensure_renderer && [[ -x "$RENDER_BIN" ]] || die "Не удалось подго
   mkdir "$scratch/zip-fast" || exit 1
   mv "$OUT" "$scratch/zip-fast/out" || exit 1
   OUT="$scratch/zip-fast/out"
+  # TESTS_OK=3 из 4 (net-quality PARTIAL) -> крестик ✗; проверяем также зелёный ✓ при успехе.
   zip_out="$(make_zip)" || exit 1
-  grep -qF "Скрипт успешно завершен через " <<< "$zip_out" &&
-    grep -qF "Файл со скриншотами лежит в $scratch/zip-fast/report.zip" <<< "$zip_out" &&
+  grep -qF "Скрипт завершен с ошибкой через " <<< "$zip_out" &&
+    grep -qF "Файл со скриншотами лежит в $scratch/zip-fast/report.zip ✗" <<< "$zip_out" &&
     ! grep -qF 'scp ' <<< "$zip_out" || exit 1
   [[ "$(unzip -Z1 "$scratch/zip-fast/report.zip")" == $'summary.png\nsysinfo.png\nsysbench.png\nsteal.png\nram.png\nnet-quality.png' ]]
 ) || die "Быстрая проверка, метрики или сводка в ZIP неверны."
@@ -641,7 +665,7 @@ LOG
   }
   export -f ping curl
   out_nq="$(bench_quality)" || exit 1
-  ul_mbps="$(sed -E $'s/\033\\[[0-9;]*m//g' <<< "$out_nq" | awk '/ОТДАЧА/ && match($0, /[0-9]+ Мбит\/с/) { print substr($0, RSTART, RLENGTH)+0; exit }')"
+  ul_mbps="$(sed -E $'s/\033\\[[0-9;]*m//g' <<< "$out_nq" | awk '/(отдача|ОТДАЧА)/ && match($0, /[0-9]+ (Мбит|мбит)\/с/) { print substr($0, RSTART, RLENGTH)+0; exit }')"
   (( ul_mbps > 900 )) || exit 1
   # Медленный канал (<165 Мбит/с): POST обрывается по --max-time (код 28, http_code=000).
   curl() {
@@ -652,7 +676,7 @@ LOG
   }
   export -f curl
   out_slow="$(bench_quality)" || exit 1
-  ul_slow="$(sed -E $'s/\033\\[[0-9;]*m//g' <<< "$out_slow" | awk '/ОТДАЧА/ && match($0, /[0-9]+ Мбит\/с/) { print substr($0, RSTART, RLENGTH)+0; exit }')"
+  ul_slow="$(sed -E $'s/\033\\[[0-9;]*m//g' <<< "$out_slow" | awk '/(отдача|ОТДАЧА)/ && match($0, /[0-9]+ (Мбит|мбит)\/с/) { print substr($0, RSTART, RLENGTH)+0; exit }')"
   (( ul_slow > 50 )) || exit 1
   # TCP-fallback при закрытом ICMP и старом curl (<7.61: 0.001 0.001).
   ping() { return 1; }
@@ -664,7 +688,7 @@ LOG
   }
   export -f ping curl
   out_tcp="$(bench_quality)" || exit 1
-  grep -qF 'ICMP/TCP' <<< "$out_tcp"
+  grep -qF 'icmp/tcp' <<< "$out_tcp"
 ) || die "bench_steal (NO_HZ) или режимы upload/TCP-fallback в bench_quality не сработали."
 (
   # Проверяем dnf_install: живой вывод лога, ретрай по IPv4 и причина ошибки при сбое.
@@ -759,7 +783,8 @@ for a in "\$@"; do [ "\$a" = -T ] && exit 2; done
 exec "$real_ln" "\$@"
 SH
   chmod +x "$fake/unzip" "$fake/ln" || exit 1
-  PATH="$fake:$PATH" make_zip && [ -f "$parent/report.zip" ] && [ ! -e "$OUT" ]
+  zip_bb="$(PATH="$fake:$PATH" make_zip)" && [ -f "$parent/report.zip" ] && [ ! -e "$OUT" ] &&
+    grep -qF 'Скрипт успешно завершен через ' <<< "$zip_bb" && grep -qF '✓' <<< "$zip_bb"
 ) || die "make_zip не сработал в режиме BusyBox (без unzip -Z1 и ln -T)."
 (
   render_image() { cp "$scratch/same.png" "$2"; }
