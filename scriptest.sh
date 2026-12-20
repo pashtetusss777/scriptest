@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.5.2"
+VERSION="0.5.3"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -106,6 +106,7 @@ RENDER_BIN=""
 RENDER_DIR=""
 ACTIVE_LOG=""
 ZIP_TMP_DIR=""
+RUN_ELAPSED=""
 declare -a REPORT_LOGS=() REPORT_IMAGES=()
 
 # ----------------------------------------------------------------------------
@@ -655,14 +656,14 @@ ensure_renderer() {
   case "$os/$arch" in
     Linux/x86_64)
       asset=scriptest-render-linux-amd64
-      hash=807f52976e0a2aaf9f979cc519bde970797155d44b3a8c43a3b4411d78a879af ;;
+      hash=fadec83d557c0c8d25a89225326bdff48e8b591e8bc088de6b127c7b463bbda8 ;;
     Linux/aarch64|Linux/arm64)
       asset=scriptest-render-linux-arm64
-      hash=2aac51b4ddea590643b06ccc7e5e7540218eb3619add317d293aab780e4950cb ;;
+      hash=05e3c034d5b4e33767e9058d9c787c3e341efb1ecff107ff0b205e767bd56c44 ;;
     *) warn "Нет рендерера для $os/$arch. Оставлю текстовые логи."; return 1 ;;
   esac
   RENDER_DIR="$(mktemp -d)" || return 1
-  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v8/$asset"
+  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v9/$asset"
   info "Готовлю рендерер ($os/$arch)..."
   if ! curl -fsSL --retry 1 --max-time 120 "$url" -o "$RENDER_DIR/render"; then
     cleanup_renderer
@@ -1765,12 +1766,19 @@ bench_quality() {
       }
       return out
     }
-    function ccColor(cc) {
-      if (cc == "CF") return goldC
-      if (cc == "RU") return violC
-      if (cc == "US") return skyC
-      if (cc == "SG" || cc == "JP") return tealC
-      return cyanC
+    function flagIcon(cc) {
+      if (cc == "CF") return "☁"
+      if (cc == "PL") return "🇵🇱"
+      if (cc == "DE") return "🇩🇪"
+      if (cc == "NL") return "🇳🇱"
+      if (cc == "FI") return "🇫🇮"
+      if (cc == "SE") return "🇸🇪"
+      if (cc == "GB") return "🇬🇧"
+      if (cc == "RU") return "🇷🇺"
+      if (cc == "US") return "🇺🇸"
+      if (cc == "SG") return "🇸🇬"
+      if (cc == "JP") return "🇯🇵"
+      return cc
     }
     function fmtMs(x) {
       if (x < 10) return sprintf("%.1f мс", x)
@@ -1789,7 +1797,6 @@ bench_quality() {
         dim = "38;2;108;116;130"; htitle = "1;38;2;31;35;40"; bright = "1;38;2;31;35;40"
         okC = "38;2;22;138;66"; warnC = "38;2;176;92;14"; badC = "38;2;198;36;48"
         cyanC = "1;38;2;14;116;144"; violC = "1;38;2;109;40;217"; skyC = "1;38;2;29;78;216"
-        tealC = "1;38;2;15;118;110"; goldC = "1;38;2;161;98;7"
         ink[6]="38;2;109;40;217"; ink[5]="38;2;22;128;60";  ink[4]="38;2;94;126;28"
         ink[3]="38;2;176;92;14";  ink[2]="38;2;194;65;12";  ink[1]="38;2;185;28;28"; ink[0]="38;2;78;94;118"
         r1dl=14; g1dl=116; b1dl=144; r2dl=22; g2dl=163; b2dl=74
@@ -1800,7 +1807,6 @@ bench_quality() {
         dim = "38;2;140;150;172"; htitle = "1;38;2;236;240;246"; bright = "1;38;2;238;242;248"
         okC = "38;2;92;224;125"; warnC = "38;2;242;190;76"; badC = "38;2;255;107;122"
         cyanC = "1;38;2;96;210;224"; violC = "1;38;2;196;156;255"; skyC = "1;38;2;120;176;255"
-        tealC = "1;38;2;86;220;186"; goldC = "1;38;2;242;198;88"
         ink[6]="38;2;204;164;255"; ink[5]="38;2;92;224;125";  ink[4]="38;2;176;224;84"
         ink[3]="38;2;242;190;76";  ink[2]="38;2;255;138;91";  ink[1]="38;2;255;107;122"; ink[0]="38;2;130;154;196"
         r1dl=56; g1dl=189; b1dl=248; r2dl=74; g2dl=222; b2dl=128
@@ -1880,7 +1886,7 @@ bench_quality() {
 
       print ""
       print "  " color(rep("─", W), rule)
-      print "  " color(padR("УЗЕЛ", 24) "  " padR("РЕГ", 3) "  " padL("ПИНГ", 8) "  " \
+      print "  " color("   " padR("УЗЕЛ", 24) "  " padL("ПИНГ", 8) "  " \
         padR("РАЗБРОС", 10) "  " padL("ДЖИТТЕР", 7) "  " padL("ПОТЕРИ", 6) "  " \
         padL("↓ Мбит", 6) "  " padL("↑ Мбит", 6), dim)
 
@@ -1888,7 +1894,6 @@ bench_quality() {
         nameMax = 23 - vislen(tag[i])
         cityTxt = (nameMax >= 4 ? viscut(city[i], nameMax) : viscut(city[i], 10))
         nodeCol = padR(color(cityTxt, bright) " " color(tag[i], dim), 24)
-        cTag = color(padR(cc[i], 3), ccColor(cc[i]))
         rttCol = padL(color(fmtMs(avg[i]), avg[i]<=40?bright:avg[i]<=120?"":dim), 8)
         spkCol = spark(samp[i], mn[i])
         jitCol = padL(color(fmtJit(jit[i]), jit[i]<=3?okC:jit[i]<=15?warnC:badC), 7)
@@ -1905,9 +1910,9 @@ bench_quality() {
           v = ulv[i] + 0
           ulCol = padL(color(sprintf("%.0f", v), v>=500?okC:v>=150?bright:warnC), 6)
         } else {
-          ulCol = padL(color("·", track), 6)
+          ulCol = padL(color("·", dim), 6)
         }
-        print "  " nodeCol "  " cTag "  " rttCol "  " spkCol "  " jitCol "  " lossCol "  " dlCol "  " ulCol
+        print "  " flagIcon(cc[i]) " " nodeCol "  " rttCol "  " spkCol "  " jitCol "  " lossCol "  " dlCol "  " ulCol
       }
 
       if (na > 0) {
@@ -2672,9 +2677,7 @@ make_zip() {
   ZIP_TMP_DIR=""
   archive="$dir/$name"
   LAST_ARCHIVE="$archive"
-  ok "Архив: $archive"
-  info "Скачай с компьютера (замени SERVER на адрес, по которому подключаешься по SSH):"
-  printf '  scp %q .\n' "$(id -un)@SERVER:$archive"
+  ok "Скрипт успешно завершен через $(format_duration "${RUN_ELAPSED:-${TESTS_ELAPSED:-0}}"). Файл со скриншотами лежит в $archive"
   if expected="$(printf '%s\n' "${REPORT_LOGS[@]/%.txt/.png}" | sort)" &&
      [[ "$(printf '%s\n' "$entries" | sort)" == "$expected" ]]; then
     for file in summary.md "${REPORT_LOGS[@]}" "${REPORT_IMAGES[@]}"; do
@@ -2805,9 +2808,6 @@ menu() {
     fi
     if [[ -n "${last_report:-}" ]]; then
       printf '  %s\n' "$last_report"
-      if [[ -n "${LAST_ARCHIVE:-}" ]]; then
-        printf '  scp %q .\n' "$(id -un)@SERVER:$LAST_ARCHIVE"
-      fi
     fi
     printf '  %b▸%b Номера через запятую или пункт меню: ' "${C_INFO}" "${C_RESET}"
     local choice
@@ -2924,6 +2924,8 @@ main() {
     fi
     RESULTS=()
     TESTS_ELAPSED=0
+    RUN_ELAPSED=""
+    local run_start=$SECONDS
     REPORT_IMAGES=()
     setup_workdir
     ensure_renderer || warn "Не удалось подготовить рендерер. Сохраню текстовые логи."
@@ -2942,13 +2944,25 @@ main() {
     make_summary
     report_status=0
     if (( STRICT && TESTS_OK < ${#SELECTED[@]} )); then report_status=1; fi
+    RUN_ELAPSED=$((SECONDS - run_start))
     local zip_status=0
     make_zip || zip_status=$?
     (( zip_status == 0 )) || report_status=$zip_status
     (( interactive )) || return "$report_status"
-    last_report="Успешно: $TESTS_OK/$TEST_TOTAL · ${LAST_ARCHIVE:-$OUT}"
+    local run_dur
+    run_dur="$(format_duration "$RUN_ELAPSED")"
     if (( zip_status )); then
       last_report="ZIP неполный · файлы отчёта: $OUT"
+    elif [[ -n "${LAST_ARCHIVE:-}" ]]; then
+      last_report="Скрипт успешно завершен через $run_dur. Файл со скриншотами лежит в $LAST_ARCHIVE"
+    else
+      last_report="Успешно: $TESTS_OK/$TEST_TOTAL · $OUT"
+    fi
+    if (( ! MAKE_PNG )); then
+      ok "Скрипт успешно завершен через $run_dur. Файлы отчёта лежат в $OUT"
+      printf '\n  %bEnter%b — перейти в главное меню · %bCtrl+C%b — выйти из скрипта: ' \
+        "${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
+      read -r _ || exit 0
     fi
     choose_tests
     OUT="$workdir"

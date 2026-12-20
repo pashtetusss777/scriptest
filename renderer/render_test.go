@@ -272,3 +272,34 @@ func TestRenderBoldBgDimStrikeAndEmptyVersion(t *testing.T) {
 		t.Fatal("фон соседней ячейки затёр выступ bold-глифа")
 	}
 }
+
+func TestRenderRectFlags(t *testing.T) {
+	dark := themes["dark"]
+	rows, cols, err := layout(strings.NewReader("🇵🇱 ☁ 🇯🇵\n"), dark, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := newRenderer(dark, rows, cols, 2, "0.5.3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, r.w*4)
+	baseline := int(r.baseline0 + 0.5)
+	capMid := int(float64(baseline) - 0.34*bodyFontSize*r.scale)
+	// Польша: верхняя половина белая, нижняя — красная.
+	plX := int(r.textX+0.8*r.advPx) * 4
+	r.renderRow(buf, capMid-6)
+	if buf[plX] < 200 || buf[plX+1] < 200 || buf[plX+2] < 200 {
+		t.Fatalf("верх флага PL не белый: %d,%d,%d", buf[plX], buf[plX+1], buf[plX+2])
+	}
+	r.renderRow(buf, capMid+6)
+	if buf[plX] < 180 || buf[plX+1] > 60 {
+		t.Fatalf("низ флага PL не красный: %d,%d,%d", buf[plX], buf[plX+1], buf[plX+2])
+	}
+	// Япония: красный круг в центре.
+	jpX := int(r.textX+(6+0.8)*r.advPx) * 4
+	r.renderRow(buf, capMid)
+	if buf[jpX] < 150 || buf[jpX+1] > 40 {
+		t.Fatalf("центр флага JP не красный: %d,%d,%d", buf[jpX], buf[jpX+1], buf[jpX+2])
+	}
+}

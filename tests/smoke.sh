@@ -79,14 +79,32 @@ curl() { echo 203.0.113.1; }
 run_test_by_id() { run_test "$1" 'тест' 5 'echo sample'; }
 main --no-png --workdir "$SMOKE_DIR/rounds"
 SH
-printf '1\n13\nq\n' | TERM=xterm-256color timeout 12 script -qec 'bash "$TMPDIR/rounds.sh"' /dev/null > "$scratch/rounds.log" ||
-  die "Меню потребовало Enter между тестами."
+printf '1\n\n13\n\nq\n' | TERM=xterm-256color timeout 12 script -qec 'bash "$TMPDIR/rounds.sh"' /dev/null > "$scratch/rounds.log" ||
+  die "Пауза после прогона без скриншотов не приняла Enter."
 [[ $(grep -c 'Доступные тесты' "$scratch/rounds.log") == 3 &&
    -s "$scratch/rounds/sysbench.txt" ]] &&
   grep -qF $'\033[3J\033[2J\033[H' "$scratch/rounds.log" &&
+  grep -qF 'перейти в главное меню' "$scratch/rounds.log" &&
+  grep -qF 'Скрипт успешно завершен через ' "$scratch/rounds.log" &&
   grep -qF sample "$scratch"/rounds/scriptest-*/rkn.txt &&
   grep -qF "Успешно: 1/1 · $scratch/rounds" "$scratch/rounds.log" ||
-  die "Повторный прогон из меню потерял отчёт, очистку экрана или путь к нему."
+  die "Повторный прогон из меню без скриншотов потерял паузу, отчёт или путь к нему."
+# Без скриншотов на паузе Ctrl+C должен завершать скрипт без возврата в меню.
+cat > "$scratch/nopng-int.sh" <<'SH'
+source ./scriptest.sh
+install_deps() { :; }
+curl() { echo 203.0.113.1; }
+run_test_by_id() { run_test "$1" 'тест' 5 'echo sample'; }
+main --no-png --workdir "$SMOKE_DIR/nopng-int"
+SH
+(
+  printf '1\n'
+  for ((i=0; i<200; i++)); do grep -qF 'перейти в главное меню' "$scratch/nopng-int.log" 2>/dev/null && break; sleep .05; done
+  printf '\003'
+  sleep 0.5
+) | TERM=xterm-256color timeout 12 script -qec 'bash "$TMPDIR/nopng-int.sh"' /dev/null > "$scratch/nopng-int.log"
+[[ $? == 130 && $(grep -c 'Доступные тесты' "$scratch/nopng-int.log") == 1 ]] ||
+  die "Ctrl+C на паузе после --no-png не вышел из скрипта."
 (
   OUT="$scratch/text"
   mkdir "$OUT" || exit 1
@@ -538,7 +556,10 @@ ensure_renderer && [[ -x "$RENDER_BIN" ]] || die "Не удалось подго
   mkdir "$scratch/zip-fast" || exit 1
   mv "$OUT" "$scratch/zip-fast/out" || exit 1
   OUT="$scratch/zip-fast/out"
-  make_zip || exit 1
+  zip_out="$(make_zip)" || exit 1
+  grep -qF "Скрипт успешно завершен через " <<< "$zip_out" &&
+    grep -qF "Файл со скриншотами лежит в $scratch/zip-fast/report.zip" <<< "$zip_out" &&
+    ! grep -qF 'scp ' <<< "$zip_out" || exit 1
   [[ "$(unzip -Z1 "$scratch/zip-fast/report.zip")" == $'summary.png\nsysinfo.png\nsysbench.png\nsteal.png\nram.png\nnet-quality.png' ]]
 ) || die "Быстрая проверка, метрики или сводка в ZIP неверны."
 (

@@ -28,6 +28,7 @@ type style struct {
 
 type cell struct {
 	char rune
+	flag uint8
 	style
 }
 
@@ -152,6 +153,31 @@ func layout(r io.Reader, t theme, version string) ([][]cell, int, error) {
 			}
 			ch, size := utf8.DecodeRuneInString(line)
 			line = line[size:]
+			flag := flagNone
+			if ch == 0x2601 {
+				flag = flagCF
+			} else if ch >= 0x1f1e6 && ch <= 0x1f1ff && len(line) > 0 {
+				nextCh, nextSz := utf8.DecodeRuneInString(line)
+				if fc := lookupFlag(ch, nextCh); fc != flagNone {
+					line = line[nextSz:]
+					flag = fc
+				}
+			}
+			if flag != flagNone {
+				start = false
+				if len(rows[len(rows)-1])+2 > limit {
+					rows = append(rows, nil)
+				}
+				if len(rows) > maxRows {
+					return nil, 0, errors.New("лог слишком длинный для одного PNG")
+				}
+				row := &rows[len(rows)-1]
+				*row = append(*row, cell{char: ' ', flag: flag, style: s}, cell{char: ' ', flag: flagSpacer, style: s})
+				if len(*row) > width {
+					width = len(*row)
+				}
+				continue
+			}
 			repeat := 1
 			if ch == '\t' {
 				ch, repeat = ' ', 4-len(rows[len(rows)-1])%4

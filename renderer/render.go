@@ -311,6 +311,13 @@ func (r *renderer) drawText(buf []byte, y int) {
 }
 
 func (r *renderer) drawCellFg(buf []byte, y int, x float64, baseline int, c cell) {
+	if c.flag == flagSpacer {
+		return
+	}
+	if c.flag >= flagCF {
+		r.drawRectFlag(buf, y, x, baseline, c.flag)
+		return
+	}
 	hasChar := c.char != ' ' && c.char != 0
 	if !hasChar && !c.underline && !c.strike {
 		return

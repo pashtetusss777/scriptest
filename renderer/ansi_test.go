@@ -110,6 +110,27 @@ func TestLayoutRejectsOversizedSingleLine(t *testing.T) {
 	}
 }
 
+func TestLayoutFlags(t *testing.T) {
+	dark := themes["dark"]
+	rows, cols, err := layout(strings.NewReader("🇵🇱 ☁️ 🇯🇵\n"), dark, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || cols != 8 {
+		t.Fatalf("неверная ширина строки с флагами: rows=%d cols=%d", len(rows), cols)
+	}
+	if rows[0][0].flag != flagPL || rows[0][1].flag != flagSpacer ||
+		rows[0][3].flag != flagCF || rows[0][4].flag != flagSpacer ||
+		rows[0][6].flag != flagJP || rows[0][7].flag != flagSpacer {
+		t.Fatalf("флаги разобраны неверно: %+v", rows[0])
+	}
+	// Флаг на границе строки переносится целиком (не рвётся на две строки).
+	rows, _, err = layout(strings.NewReader(strings.Repeat("a", columns-1)+"🇩🇪\n"), dark, "")
+	if err != nil || len(rows) != 2 || len(rows[0]) != columns-1 || rows[1][0].flag != flagDE || rows[1][1].flag != flagSpacer {
+		t.Fatalf("перенос флага на границе сломан: err=%v rows=%d", err, len(rows))
+	}
+}
+
 func TestLayoutEmpty(t *testing.T) {
 	if _, _, err := layout(strings.NewReader("\n\n"), themes["dark"], ""); err == nil {
 		t.Fatal("пустой лог принят")
