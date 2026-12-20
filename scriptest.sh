@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.4.7"
+VERSION="0.4.8"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -1091,57 +1091,184 @@ bench_steal() {
     done
   } | awk -v theme="$theme" '
     function c(s, k) { return k != "" ? "\033[" k "m" s "\033[0m" : s }
+    function vislen(s,   t) {
+      t = s; gsub(/\033\[[0-9;]*m/, "", t); gsub(/[\200-\277]/, "", t); return length(t)
+    }
+    function viscut(s, maxw,   i, L, n, ch, cut) {
+      if (vislen(s) <= maxw) return s
+      if (maxw <= 1) return "…"
+      L = length(s); n = 0; cut = 0
+      for (i = 1; i <= L; i++) {
+        ch = substr(s, i, 1)
+        if (ch < "\200" || ch > "\277") { if (n == maxw - 1) break; n++ }
+        cut = i
+      }
+      return substr(s, 1, cut) "…"
+    }
     function rep(ch, n,   s, j) { s=""; for(j=0;j<n;j++) s=s ch; return s }
-    function meter(pct,   len, fill, j, out, col) {
-      len = 40
-      fill = int((pct / 15.0) * len + 0.5)
+    function padR(s, w,   d) { d = w - vislen(s); return d > 0 ? s rep(" ", d) : s }
+    function padL(s, w,   d) { d = w - vislen(s); return d > 0 ? rep(" ", d) s : s }
+    function low(x, a, b, c0, d, e) { return x<=a?6:x<=b?5:x<=c0?4:x<=d?3:x<=e?2:1 }
+    function pips(g,   j, out, col) {
+      col = (g ? ink[g] : dim); out = ""
+      for (j = 1; j <= 6; j++) out = out (j <= g ? c("▪", col) : c("▫", trk))
+      return out
+    }
+    function sColor(pct) { return pct <= 1 ? okC : pct <= 3 ? warnC : badC }
+    function bar(pct, scale, len,   fill, j, out, t, r, g, b, col) {
+      fill = (scale > 0 ? int((pct / scale) * len + 0.5) : 0)
       if (fill > len) fill = len
       if (pct > 0 && fill == 0) fill = 1
-      col = (pct <= 1 ? okC : pct <= 3 ? warnC : badC)
       out = ""
-      for (j = 1; j <= len; j++) out = out (j <= fill ? c("▓", col) : c("░", trk))
+      for (j = 1; j <= len; j++) {
+        if (j <= fill) {
+          t = (len > 1 ? (j - 1) / (len - 1) : 0)
+          if (pct <= 1) {
+            r = int(g1r + (g2r - g1r) * t + 0.5)
+            g = int(g1g + (g2g - g1g) * t + 0.5)
+            b = int(g1b + (g2b - g1b) * t + 0.5)
+            col = "38;2;" r ";" g ";" b
+          } else if (pct <= 3) {
+            r = int(w1r + (w2r - w1r) * t + 0.5)
+            g = int(w1g + (w2g - w1g) * t + 0.5)
+            b = int(w1b + (w2b - w1b) * t + 0.5)
+            col = "38;2;" r ";" g ";" b
+          } else {
+            r = int(b1r + (b2r - b1r) * t + 0.5)
+            g = int(b1g + (b2g - b1g) * t + 0.5)
+            b = int(b1b + (b2b - b1b) * t + 0.5)
+            col = "38;2;" r ";" g ";" b
+          }
+          out = out c("▓", col)
+        } else {
+          out = out c("░", trk)
+        }
+      }
+      return out
+    }
+    function spark(   j, v, lvl, out) {
+      out = ""
+      for (j = 1; j <= ns; j++) {
+        v = spct[j]
+        if (v <= 0.05) lvl = 1
+        else if (v <= 0.3) lvl = 2
+        else if (v <= 0.8) lvl = 3
+        else if (v <= 1.5) lvl = 4
+        else if (v <= 3.0) lvl = 5
+        else if (v <= 6.0) lvl = 6
+        else if (v <= 12.0) lvl = 7
+        else lvl = 8
+        out = out c(spk[lvl], sColor(v))
+      }
       return out
     }
     BEGIN {
+      W = 82
+      split("▁ ▂ ▃ ▄ ▅ ▆ ▇ █", spk, " ")
+      split("F D C B A A+", letter, " ")
       if (theme == "light") {
         acc="1;38;2;73;86;177"; hi="1;38;2;31;35;40"; dim="38;2;108;116;130"
-        rule="38;2;204;208;218"; trk="38;2;166;172;186"
+        rule="38;2;204;208;218"; trk="38;2;166;172;186"; cyan="38;2;14;116;144"
         okC="38;2;22;138;66"; warnC="38;2;176;92;14"; badC="38;2;198;36;48"
+        ink[6]="38;2;109;40;217"; ink[5]="38;2;22;128;60";  ink[4]="38;2;94;126;28"
+        ink[3]="38;2;176;92;14";  ink[2]="38;2;194;65;12";  ink[1]="38;2;185;28;28"
+        g1r=14;g1g=148;g1b=116; g2r=22;g2g=163;g2b=74
+        w1r=202;w1g=138;w1b=4;  w2r=217;w2g=119;w2b=6
+        b1r=220;b1g=78;b1b=38;  b2r=185;b2g=28;b2b=28
       } else {
         acc="1;38;2;147;169;255"; hi="1;38;2;236;240;246"; dim="38;2;140;150;172"
-        rule="38;2;64;70;86"; trk="38;2;68;76;94"
+        rule="38;2;64;70;86"; trk="38;2;68;76;94"; cyan="38;2;96;210;224"
         okC="38;2;92;224;125"; warnC="38;2;242;190;76"; badC="38;2;255;107;122"
+        ink[6]="38;2;204;164;255"; ink[5]="38;2;92;224;125";  ink[4]="38;2;176;224;84"
+        ink[3]="38;2;242;190;76";  ink[2]="38;2;255;138;91";  ink[1]="38;2;255;107;122"
+        g1r=56;g1g=189;g1b=248; g2r=74;g2g=222;g2b=128
+        w1r=245;w1g=198;w1b=82; w2r=245;w2g=142;w2b=38
+        b1r=255;b1g=138;b1b=91; b2r=248;b2g=82;b2b=104
       }
-      print "  " c("SCRIPTEST", acc) " " c("//", dim) " " c("CPU STEAL", hi) rep(" ", 28) c("5 СЕК · /proc/stat", dim)
-      print "  " c(rep("━", 14), acc) c(rep("─", 54), rule)
-      print ""
-      fflush()
     }
     $1 != "cpu" || NF < 9 { exit 1 }
     {
       # Поля guest уже учтены в user/nice.
       total = 0; for (i = 2; i <= 9; i++) total += $i
+      idle = $5; iow = $6; st = $9
+      busy = total - idle - iow - st
       if (NR > 1) {
-        dt = total - prev; ds = $9 - old
+        dt = total - pTot; ds = st - pSt; di = idle - pIdle; dw = iow - pIow; db = busy - pBusy
         if (dt <= 0 || ds < 0 || ds > dt) exit 1
-        pct = 100 * ds / dt; if (pct > peak) peak = pct
-        ticks += dt; stolen += ds
-        rc = (pct <= 1 ? okC : pct <= 3 ? warnC : badC)
-        printf "  %s  %s   %s   %s\n", c("▍", rc), c(sprintf("%d с", NR-1), dim), \
-          c(sprintf("%6.2f%%", pct), "1;" rc), meter(pct)
-        fflush()
+        if (di < 0) di = 0; if (dw < 0) dw = 0; if (db < 0) db = 0
+        ns++
+        spct[ns] = 100 * ds / dt
+        bpct[ns] = 100 * db / dt
+        wpct[ns] = 100 * dw / dt
+        ipct[ns] = 100 * di / dt
+        if (ns == 1 || spct[ns] < minSt) minSt = spct[ns]
+        if (spct[ns] > peak) peak = spct[ns]
+        totTicks += dt; totSt += ds; totBusy += db; totIow += dw; totIdle += di
       }
-      prev = total; old = $9
+      pTot = total; pSt = st; pIdle = idle; pIow = iow; pBusy = busy
     }
     END {
-      if (NR != 6 || !ticks) exit 1
-      avg = 100 * stolen / ticks
-      rc = (avg <= 1 ? okC : avg <= 3 ? warnC : badC)
-      st = (avg <= 1 ? "норма, признаков оверселла нет" : avg <= 3 ? "умеренное ожидание" : "высокая конкуренция за CPU")
+      if (NR != 6 || !totTicks || ns != 5) exit 1
+      avg = 100 * totSt / totTicks
+      busyAvg = 100 * totBusy / totTicks
+      iowAvg = 100 * totIow / totTicks
+      idleAvg = 100 * totIdle / totTicks
+      g = low(avg, 0.5, 1, 3, 5, 10)
+      scale = (peak > 45 ? 100 : peak > 14 ? 50 : 15)
+
+      # Фирменная безрамочная шапка scriptest.
+      hdrL = c("SCRIPTEST", acc) " " c("//", dim) " " c("CPU STEAL", hi)
+      hdrR = c("ОЦЕНКА ", dim) c(letter[g], "1;" ink[g]) "  " pips(g)
+      gap = W - vislen(hdrL) - vislen(hdrR); if (gap < 2) gap = 2
+      print "  " hdrL rep(" ", gap) hdrR
+      print "  " c(rep("━", 16), acc) c(rep("─", W - 16), rule)
       print ""
-      print "  " c(rep("─", 68), rule)
-      printf "  %s %s %s %s %s\n", c(sprintf("CPU Steal: %.2f%%", avg), "1;" rc), \
-        c("·", dim), c(sprintf("max %.2f%%", peak), hi), c("·", dim), c(st, dim)
+
+      # Ключевые показатели с вертикальным рельсом ▍.
+      avgNote = (avg <= 0.5 ? "отлично · гипервизор не мешает" : \
+                 avg <= 1.0 ? "норма · признаков оверселла нет" : \
+                 avg <= 3.0 ? "умеренное ожидание процессора" : \
+                 avg <= 5.0 ? "заметная конкуренция на хосте" : "высокий риск оверселла CPU")
+      peakNote = (peak <= 1.0 ? "ровная работа без всплесков" : \
+                  peak <= 3.0 ? "небольшие кратковременные пики" : \
+                  peak <= 8.0 ? "заметные всплески ожидания" : "сильные просадки по CPU")
+      print "  " c("▍", ink[g]) " " padR(c("СРЕДНИЙ STEAL", dim), 14) " " \
+        padL(c(sprintf("%.2f%%", avg), "1;" ink[g]), 7) "   " \
+        bar(avg, scale, 22) "   " c(viscut(avgNote, 30), dim)
+      print "  " c("▍", sColor(peak)) " " padR(c("ПИК (MAX)", dim), 14) " " \
+        padL(c(sprintf("%.2f%%", peak), "1;" sColor(peak)), 7) "   " \
+        bar(peak, scale, 22) "   " c(viscut(peakNote, 30), dim)
+      print "  " c("▍", sColor(minSt)) " " padR(c("МИН / ДИНАМИКА", dim), 14) " " \
+        padL(c(sprintf("%.2f%%", minSt), hi), 7) "   " \
+        padR(spark(), 22) "   " c("5 замеров · шаг 1 с", dim)
+      profTxt = sprintf("busy %.1f%% · iowait %.1f%% · steal %.1f%% · idle %.1f%%", busyAvg, iowAvg, avg, idleAvg)
+      print "  " c("▍", cyan) " " padR(c("ПРОФИЛЬ CPU", dim), 14) " " \
+        padL(c(sprintf("%.1f%%", busyAvg), hi), 7) "   " c(viscut(profTxt, W - 27), dim)
+
+      print ""
+      print "  " c(rep("─", W), rule)
+      scaleHdr = sprintf("ШКАЛА STEAL (0–%d%%)", scale)
+      print "  " c(padR("СЕК", 4) "  " padL("STEAL", 7) "   " padR(scaleHdr, 38) "   " \
+        padL("BUSY", 7) "  " padL("IOWAIT", 7) "  " padL("IDLE", 7), dim)
+
+      for (j = 1; j <= ns; j++) {
+        sc = sColor(spct[j])
+        wc = (wpct[j] >= 10 ? warnC : dim)
+        print "  " c(padR(sprintf("%d с", j), 4), dim) "  " \
+          padL(c(sprintf("%.2f%%", spct[j]), "1;" sc), 7) "   " \
+          bar(spct[j], scale, 38) "   " \
+          padL(c(sprintf("%.1f%%", bpct[j]), bpct[j]>=70 ? warnC : ""), 7) "  " \
+          padL(c(sprintf("%.1f%%", wpct[j]), wc), 7) "  " \
+          padL(c(sprintf("%.1f%%", ipct[j]), dim), 7)
+      }
+
+      print ""
+      print "  " c(rep("─", W), rule)
+      verdict = (avg <= 1 ? "гипервизор не ограничивает CPU" : avg <= 3 ? "лёгкая конкуренция за CPU" : "признаки оверселла на хосте")
+      printf "  %s %s %s %s %s\n", c(sprintf("CPU Steal: %.2f%%", avg), "1;" ink[g]), \
+        c("·", dim), c(sprintf("max %.2f%%", peak), hi), c("·", dim), \
+        c(verdict " (класс " letter[g] ")", dim)
+      print "  " c("/proc/stat · 5 интервалов по 1 с · норма ≤1% · >3% нагрузка соседей", dim)
     }'
 }
 
