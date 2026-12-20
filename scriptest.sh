@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.4.2"
+VERSION="0.4.3"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -25,7 +25,10 @@ err()   { printf '%s\n' "${C_BOLD}[scriptest]${C_RESET} ${C_ERR}ERROR${C_RESET} 
 warn()  { printf '%s\n' "${C_BOLD}[scriptest]${C_RESET} ${C_INFO}WARN${C_RESET} $*"; }
 die()   { err "$*"; exit 1; }
 clear_screen() {
-  if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then printf '\033[2J\033[H'; fi
+  if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then
+    clear 2>/dev/null || true
+    printf '\033[3J\033[2J\033[H'
+  fi
 }
 
 # ----------------------------------------------------------------------------
@@ -119,7 +122,7 @@ TESTS=(
   "steal|CPU Steal — время ожидания процессора у гипервизора|15"
   "ram|RAM — чтение и запись памяти|30"
   "net-quality|Network Quality — задержка, джиттер и потери|45"
-  "rkn|RKN Block Checker — проверка блокировок РКН|300"
+  "rkn|censorcheck.tlab.pw — проверка блокировок РКН и ТСПУ|300"
 )
 
 # test_field <id> title|tmo — достать поле теста из TESTS
@@ -401,7 +404,7 @@ detect_pkg() {
 }
 
 install_deps() {
-  local cmd pkg id need_sysbench=0 need_pip=0
+  local cmd pkg id need_sysbench=0
   local -a commands=(curl timeout) need=() install=()
   (( MAKE_PNG && MAKE_ZIP )) && commands+=(zip unzip)
   for id in "${SELECTED[@]}"; do
@@ -409,10 +412,7 @@ install_deps() {
       sysbench|ram) command -v sysbench >/dev/null || need_sysbench=1 ;;
       net-quality) commands+=(ping) ;;
       geocheck) commands+=(tar) ;;
-      rkn)
-        if ! command -v rkn-check >/dev/null && ! python3 -m pip --version >/dev/null 2>&1; then
-          need_pip=1
-        fi ;;
+      rkn) commands+=(wget nslookup nc openssl python3 ss) ;;
       ipcheck|ipregion|dpi|insta|speed-*|yabs) commands+=(wget jq bc nc dig ip) ;;
     esac
   done
@@ -423,13 +423,15 @@ install_deps() {
       timeout:*) pkg=coreutils ;;
       ping:apt) pkg=iputils-ping ;; ping:*) pkg=iputils ;;
       nc:dnf|nc:yum) pkg=nmap-ncat ;; nc:pacman) pkg=gnu-netcat ;; nc:*) pkg=netcat-openbsd ;;
-      dig:apt) pkg=dnsutils ;; dig:pacman) pkg=bind ;; dig:apk) pkg=bind-tools ;; dig:*) pkg=bind-utils ;;
-      ip:dnf|ip:yum) pkg=iproute ;; ip:*) pkg=iproute2 ;;
+      dig:apt|nslookup:apt) pkg=dnsutils ;; dig:pacman|nslookup:pacman) pkg=bind ;;
+      dig:apk|nslookup:apk) pkg=bind-tools ;; dig:*|nslookup:*) pkg=bind-utils ;;
+      ip:dnf|ip:yum|ss:dnf|ss:yum) pkg=iproute ;; ip:*|ss:*) pkg=iproute2 ;;
+      python3:pacman) pkg=python ;;
     esac
     [[ " ${need[*]} " == *" $pkg "* ]] || need+=("$pkg")
   done
   [[ "$PKG" == pacman ]] && need_sysbench=0
-  (( ${#need[@]} || need_sysbench || need_pip )) || return 0
+  (( ${#need[@]} || need_sysbench )) || return 0
   case "$PKG" in
     apt) install=(apt-get install -y)
       $SUDO apt-get update -y >/dev/null 2>&1 || warn "Не удалось обновить индекс apt." ;;
@@ -448,14 +450,6 @@ install_deps() {
       $SUDO "${install[@]}" epel-release >/dev/null 2>&1 || true
     fi
     $SUDO "${install[@]}" sysbench >/dev/null 2>&1 || warn "Не удалось установить sysbench."
-  fi
-  if (( need_pip )); then
-    case "$PKG" in
-      apk) pkg=py3-pip ;;
-      pacman) pkg=python-pip ;;
-      *) pkg=python3-pip ;;
-    esac
-    $SUDO "${install[@]}" "$pkg" >/dev/null 2>&1 || warn "Не удалось установить $pkg для RKN."
   fi
 }
 
@@ -488,14 +482,14 @@ ensure_renderer() {
   case "$os/$arch" in
     Linux/x86_64)
       asset=scriptest-render-linux-amd64
-      hash=84b61e691dde8eab99c013a892cd8f481d9f778d44dd23b93f2079db5555d0d6 ;;
+      hash=22ae0744ee9b678c69bb33d684f68dbf79970119a61c8b65857b5bc7fe3aed06 ;;
     Linux/aarch64|Linux/arm64)
       asset=scriptest-render-linux-arm64
-      hash=161c99431623bb768dc7e4ad5e7b43633c784dc8195e81f7cf2e508e1de0aa48 ;;
+      hash=7157b0d96bc18727c2b8dffdb39e0dc643b3af604040ec610fee0f2696cad737 ;;
     *) warn "Нет рендерера для $os/$arch. Оставлю текстовые логи."; return 1 ;;
   esac
   RENDER_DIR="$(mktemp -d)" || return 1
-  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v3/$asset"
+  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v4/$asset"
   info "Готовлю рендерер ($os/$arch)..."
   if ! curl -fsSL --retry 1 --max-time 120 "$url" -o "$RENDER_DIR/render"; then
     cleanup_renderer
@@ -655,8 +649,11 @@ sanitize_stream() {
         if (bel && (!st || bel < st)) line = substr(rest, bel + 1)
         else if (st) line = substr(rest, st + 2)
         else line = ""
+      } else if (kind ~ /^[()*+]$/) {
+        # Обозначение кодировки (например ESC ( B из tput sgr0): 3 байта.
+        line = substr(rest, 3)
       } else {
-        line = rest
+        line = substr(rest, 2)
       }
     }
     buf[++nb] = cur
@@ -1051,36 +1048,6 @@ bench_quality() {
   (( replies == 3 )) || return 3
 }
 
-bench_rkn() {
-  local -a checker=(rkn-check)
-  export PYTHONUTF8=1 PYTHONUNBUFFERED=1 NO_COLOR=1
-  if ! command -v rkn-check >/dev/null; then
-    if ! python3 -c 'import sys; sys.exit(sys.version_info < (3,10))' 2>/dev/null; then
-      echo 'Для RKN Block Checker нужен Python 3.10+ или установленный rkn-check.'
-      return 1
-    fi
-    # run_job удалит пакет вместе с рабочей папкой теста.
-    PIP_ROOT_USER_ACTION=ignore python3 -m pip install -q --disable-pip-version-check --no-input --no-cache-dir \
-      --only-binary=:all: --target "$PWD/packages" rkn-block-checker==0.6.0 || return 1
-    export PYTHONPATH="$PWD/packages"
-    checker=(python3 -m rkn_checker)
-  fi
-  # При --no-self-info версия 0.6.0 всё равно печатает ошибку получения IP в шапке.
-  "${checker[@]}" --no-self-info | awk '
-    /^=+$/ || /fetch IP info$/ || /^  RKN Block Checker$/ {next}
-    !started && (/^[- ]+$/ || !NF) {next}
-    {
-      started=1
-      if (/\[[^]]+ [A-Z][A-Z]\][ ]*$/) sub(/\[[^] ]+ /, "[")
-      if (/^  (Whitelist:|Blacklist:)/) summary++
-      if (/✓ OK/) sub(/✓ OK/, "\033[32m&\033[0m")
-      else if (/✗ /) sub(/✗ /, "\033[31m×\033[0m ")
-      else if (/~ LIKELY/) sub(/~ LIKELY/, "\033[33m&\033[0m")
-      print; fflush()
-    }
-    END {if(summary < 2) exit 1}'
-}
-
 run_yabs() {
   local cmd="curl -fsSL https://yabs.sh > yabs.sh && $SUDO bash yabs.sh -4"
   run_test "yabs" "$(test_field yabs title)" "$(test_field yabs tmo)" "$cmd"
@@ -1110,8 +1077,19 @@ run_test_by_id() {
       ;;
     dpi)         run_test "$id" "$title" "$tmo" "wget -qO- https://github.com/vernette/censorcheck/raw/master/censorcheck.sh > dpi.sh && bash dpi.sh --mode dpi" ;;
     insta)       run_test "$id" "$title" "$tmo" "curl -fsSL https://bench.openode.xyz/checker_inst.sh > insta.sh && bash insta.sh" ;;
-    speed-ru)    run_test "$id" "$title" "$tmo" "wget -qO- https://bench.tlab.pw > speed.sh && bash speed.sh" ;;
-    speed-world) run_speed "$id" "$title" "$tmo" "wget -qO- https://bench.sh > speed.sh && bash speed.sh" "wget -qO- https://speed.tlab.pw > speed.sh && bash speed.sh" ;;
+    speed-ru|speed-world)
+      # bench.tlab.pw и speed.tlab.pw ищут Docker/LXC через grep по /proc/1/*
+      # без 2>/dev/null (в контейнерах и без root в лог попадает Permission denied)
+      # и вызывают clear без проверки TERM.
+      local tlab_sed='s#(grep -qa (docker|lxc) /proc/1/cgroup|grep -qa container=lxc /proc/1/environ)(;|$)#\1 2>/dev/null\3#g'
+      if [[ "$id" == speed-ru ]]; then
+        run_test "$id" "$title" "$tmo" "wget -qO- https://bench.tlab.pw > speed.sh && sed -E '$tlab_sed' speed.sh > speed.patched && TERM=xterm bash speed.patched"
+      else
+        run_speed "$id" "$title" "$tmo" \
+          "wget -qO- https://bench.sh > speed.sh && TERM=xterm bash speed.sh" \
+          "wget -qO- https://speed.tlab.pw > speed.sh && sed -E '$tlab_sed' speed.sh > speed.patched && TERM=xterm bash speed.patched"
+      fi
+      ;;
     yabs)        run_yabs ;;
     geocheck)
       # GeoCheck отключает цвета при записи в файл. В контейнер его лаунчер
@@ -1125,7 +1103,7 @@ run_test_by_id() {
     steal)       run_test "$id" "$title" "$tmo" "$(declare -f bench_steal); bench_steal" ;;
     ram)         run_test "$id" "$title" "$tmo" "$(declare -f bench_ram); bench_ram" ;;
     net-quality) run_test "$id" "$title" "$tmo" "$(declare -f bench_quality); bench_quality" ;;
-    rkn)         run_test "$id" "$title" "$tmo" "$(declare -f bench_rkn); bench_rkn" ;;
+    rkn)         run_test "$id" "$title" "$tmo" "wget -qO- https://censorcheck.tlab.pw > censorcheck.sh && TERM=xterm bash censorcheck.sh" ;;
     *) warn "Неизвестный тест: $id" ;;
   esac
 }
@@ -1703,6 +1681,7 @@ main() {
   parse_flags "$@"
   case "$THEME" in light|dark) ;; *) die "Тема должна быть light или dark." ;; esac
 
+  clear_screen
   info "scriptest v$VERSION"
   # apt/dnf не должны задавать вопросов из дочерних скриптов
   export DEBIAN_FRONTEND=noninteractive

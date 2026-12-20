@@ -106,7 +106,7 @@ func TestPromoFooterContent(t *testing.T) {
 		joined += it.text + "|"
 		flags[it.kind] = true
 	}
-	for _, want := range []string{"Польша", "Нидерланды", "vyrex.co", "промокод", "STEST"} {
+	for _, want := range []string{"Польша", "Нидерланды", "vyrex.co", "промокод ", "STEST"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("в промо-подвале нет %q: %q", want, joined)
 		}

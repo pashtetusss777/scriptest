@@ -75,13 +75,14 @@ curl() { echo 203.0.113.1; }
 run_test_by_id() { run_test "$1" 'тест' 5 'echo sample'; }
 main --no-png --workdir "$SMOKE_DIR/rounds"
 SH
-printf '1\n13\nq\n' | timeout 12 script -qec 'bash "$TMPDIR/rounds.sh"' /dev/null > "$scratch/rounds.log" ||
+printf '1\n13\nq\n' | TERM=xterm-256color timeout 12 script -qec 'bash "$TMPDIR/rounds.sh"' /dev/null > "$scratch/rounds.log" ||
   die "Меню потребовало Enter между тестами."
 [[ $(grep -c 'Доступные тесты' "$scratch/rounds.log") == 3 &&
    -s "$scratch/rounds/sysbench.txt" ]] &&
+  grep -qF $'\033[3J\033[2J\033[H' "$scratch/rounds.log" &&
   grep -qF sample "$scratch"/rounds/scriptest-*/rkn.txt &&
   grep -qF "Успешно: 1/1 · $scratch/rounds" "$scratch/rounds.log" ||
-  die "Повторный прогон из меню потерял отчёт или путь к нему."
+  die "Повторный прогон из меню потерял отчёт, очистку экрана или путь к нему."
 (
   OUT="$scratch/text"
   mkdir "$OUT" || exit 1
@@ -328,44 +329,51 @@ chmod +x "$ipcheck_stub"
   OUT="$(mktemp -d "$scratch/rkn-XXXXXX")" || exit 1
   MAKE_PNG=0
   RESULTS=()
-  rkn-check() {
-    [[ "$*" == --no-self-info ]] || return 1
-    printf "=====\n  RKN Block Checker\n=====\n  couldn't fetch IP info\n-----\n"
-    printf 'Whitelist (should always work)\n  sample   ✓ OK   200  [🇳🇱 NL]  \n'
-    printf '  Whitelist: 1/1 working\n  Blacklist: 0/1 open, 1/1 blocked\n'
+  wget() {
+    [[ "$*" == '-qO- https://censorcheck.tlab.pw' ]] || return 1
+    echo 'printf "\033[32mOK:10\033[0m  BLOCKED:2  PARTIAL:1  Total:13\n"'
   }
-  export -f rkn-check
+  export -f wget
   run_test_by_id rkn
-  [[ "${RESULTS[0]}" == 'rkn|OK|'* ]] && grep -qF '[NL]' "$OUT/rkn.txt" &&
-    ! grep -Eq 'fetch IP info|=====|RKN Block Checker' "$OUT/rkn.txt" || exit 1
-  rkn-check() { echo 'incomplete'; }
+  [[ "${RESULTS[0]}" == 'rkn|OK|'* ]] &&
+    grep -qF $'\033[32mOK:10\033[0m  BLOCKED:2' "$OUT/rkn.txt" || exit 1
+  wget() { echo 'echo incomplete-script-ran'; return 4; }
   run_test_by_id rkn
-  [[ "${RESULTS[1]}" == 'rkn|FAILED|'* ]]
-) || die "RKN: ошибка обработки заголовка или неполного отчёта."
+  [[ "${RESULTS[1]}" == 'rkn|FAILED|'* ]] &&
+    ! grep -qF 'incomplete-script-ran' "$OUT/rkn.txt" && ! compgen -G "$OUT/.bench-*" >/dev/null
+) || die "Ошибка запуска CensorCheck TLAB или обработки сбоя загрузки."
 (
-  OUT="$(mktemp -d "$scratch/rkn-pip-XXXXXX")" || exit 1
+  OUT="$(mktemp -d "$scratch/speed-ru-XXXXXX")" || exit 1
   MAKE_PNG=0
   RESULTS=()
-  # Проверяем временную установку без обращения к PyPI и системному Python.
-  command() {
-    [[ "$*" != '-v rkn-check' ]] || return 1
-    builtin command "$@"
-  }
-  python3() {
+  wget() {
     case "$*" in
-      -c*) return 0 ;;
-      "-m pip install "*"--target $PWD/packages rkn-block-checker==0.6.0")
-        mkdir "$PWD/packages" ;;
-      "-m rkn_checker --no-self-info")
-        [[ "$PYTHONPATH" == "$PWD/packages" && -d "$PYTHONPATH" ]] || return 1
-        printf '  Whitelist: 1/1 working\n  Blacklist: 0/1 open, 1/1 blocked\n' ;;
+      '-qO- https://bench.tlab.pw'|'-qO- https://speed.tlab.pw')
+        cat <<'SH'
+if grep -qa container=lxc /proc/1/environ; then virt=LXC; else virt=Dedicated; fi
+printf 'Virt: %s\n' "$virt"
+SH
+        ;;
       *) return 1 ;;
     esac
   }
-  export -f command python3
-  run_test_by_id rkn
-  [[ "${RESULTS[0]}" == 'rkn|OK|'* ]] && ! compgen -G "$OUT/.bench-*" >/dev/null
-) || die "RKN: временная установка или очистка пакетов не сработала."
+  grep() {
+    if [[ "$*" == *'/proc/1/environ'* ]]; then
+      printf 'grep: /proc/1/environ: Permission denied\n' >&2
+      return 2
+    fi
+    command grep "$@"
+  }
+  export -f wget grep
+  run_test_by_id speed-ru
+  [[ "${RESULTS[0]}" == 'speed-ru|OK|'* ]] &&
+    grep -qF 'Virt: Dedicated' "$OUT/speed-ru.txt" &&
+    ! grep -qF 'Permission denied' "$OUT/speed-ru.txt" || exit 1
+  run_test_by_id speed-world
+  [[ "${RESULTS[2]}" == 'speed-world-fallback|OK|'* ]] &&
+    grep -qF 'Virt: Dedicated' "$OUT/speed-world-fallback.txt" &&
+    ! grep -qF 'Permission denied' "$OUT/speed-world-fallback.txt"
+) || die "bench.tlab.pw / speed.tlab.pw: ошибка чтения /proc/1/environ попала в отчёт."
 (
   OUT="$(mktemp -d "$scratch/geocheck-XXXXXX")" || exit 1
   MAKE_PNG=0
@@ -436,6 +444,9 @@ grep -qF 'NEW' "$scratch/sanitized.txt" &&
 printf 'old\rKEEP1\033[K\nKEEP2\033[0K\n' | sanitize_stream > "$scratch/sanitized.txt"
 grep -qxF 'KEEP1' "$scratch/sanitized.txt" && grep -qxF 'KEEP2' "$scratch/sanitized.txt" ||
   die "Стирание до конца строки ESC[K удалило текст."
+printf '\033[36mURL\033(B\033[m\n' | sanitize_stream > "$scratch/sanitized.txt"
+grep -qxF $'\033[36mURL\033[0m' "$scratch/sanitized.txt" ||
+  die "Последовательность ESC(B из tput sgr0 оставила мусор в логе."
 printf '\033[41;37;1mBADGE\033[0m\n' | sanitize_stream > "$scratch/sanitized.txt"
 grep -qF $'\033[41;37;1mBADGE\033[0m' "$scratch/sanitized.txt" ||
   die "Стандартный фон не сохранился для палитры темы."

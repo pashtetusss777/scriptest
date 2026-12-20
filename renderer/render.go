@@ -73,7 +73,7 @@ func buildPromo(t theme) []promoItem {
 		{text: "·", color: sep, gap: 10},
 		{text: "vyrex.co", color: t.accent, gap: 9},
 		{text: "·", color: sep, gap: 9},
-		{text: "промокод", color: t.footer, gap: 4},
+		{text: "промокод ", color: t.footer},
 		{text: "STEST", color: t.accent, bold: true},
 	}
 }
