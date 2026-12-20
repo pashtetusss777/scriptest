@@ -303,3 +303,24 @@ func TestRenderRectFlags(t *testing.T) {
 		t.Fatalf("центр флага JP не красный: %d,%d,%d", buf[jpX], buf[jpX+1], buf[jpX+2])
 	}
 }
+
+func TestRenderVectorIcons(t *testing.T) {
+	dark := themes["dark"]
+	rows, cols, err := layout(strings.NewReader("\x1b[38;2;92;224;125m🔲\x1b[0m \x1b[38;2;147;169;255m📟\x1b[0m \x1b[38;2;242;190;76m💾\x1b[0m\n"), dark, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := newRenderer(dark, rows, cols, 2, "0.5.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, r.w*4)
+	baseline := int(r.baseline0 + 0.5)
+	capMid := int(float64(baseline) - 0.35*bodyFontSize*r.scale)
+	// Центр иконки CPU (залитый кристалл) должен быть зелёным.
+	cpuX := int(r.textX+0.82*r.advPx) * 4
+	r.renderRow(buf, capMid)
+	if buf[cpuX+1] < 180 || buf[cpuX] > 120 {
+		t.Fatalf("иконка CPU не нарисована зелёным: %d,%d,%d", buf[cpuX], buf[cpuX+1], buf[cpuX+2])
+	}
+}

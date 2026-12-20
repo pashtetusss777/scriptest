@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.5.4"
+VERSION="0.5.5"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -660,14 +660,14 @@ ensure_renderer() {
   case "$os/$arch" in
     Linux/x86_64)
       asset=scriptest-render-linux-amd64
-      hash=fadec83d557c0c8d25a89225326bdff48e8b591e8bc088de6b127c7b463bbda8 ;;
+      hash=d13bc37fdf2d2386a3aaca28011f5e232155e5c9757487c7adfe5562154fbdae ;;
     Linux/aarch64|Linux/arm64)
       asset=scriptest-render-linux-arm64
-      hash=05e3c034d5b4e33767e9058d9c787c3e341efb1ecff107ff0b205e767bd56c44 ;;
+      hash=c51ba29c1a8c61206d7d9535b04322986d8dfeac43f9d0912f65626b727d67d5 ;;
     *) warn "Нет рендерера для $os/$arch. Оставлю текстовые логи."; return 1 ;;
   esac
   RENDER_DIR="$(mktemp -d)" || return 1
-  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v9/$asset"
+  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v10/$asset"
   info "Готовлю рендерер ($os/$arch)..."
   if ! curl -fsSL --retry 1 --max-time 120 "$url" -o "$RENDER_DIR/render"; then
     cleanup_renderer
@@ -743,21 +743,61 @@ setup_workdir() {
   virt="$(systemd-detect-virt 2>/dev/null)" || true
   [ -n "$virt" ] || virt="?"
 
-  {
-    echo "scriptest v$VERSION"
-    echo "Hostname : $(hostname 2>/dev/null || echo '?')"
-    echo "IP       : $ip"
-    echo "OS       : $os_pretty"
-    echo "Kernel   : $kernel"
-    echo "Virt     : $virt"
-    echo "CPU      : $cpu_model ($cores vCPU)"
-    echo "RAM      : ${ram_gb} GB"
-    echo "Disk /   : $disk"
-    echo "TCP CC   : $(sysctl_read net.ipv4.tcp_congestion_control || echo '?')"
-    echo "Date     : $(date -u '+%Y-%m-%d %H:%M UTC')"
-  } > "$SYSINFO_FILE" || die "Не удалось записать $SYSINFO_FILE"
+  local host tcp_cc date_utc arch_tag
+  host="$(hostname 2>/dev/null || echo '?')"
+  tcp_cc="$(sysctl_read net.ipv4.tcp_congestion_control || echo '?')"
+  date_utc="$(date -u '+%Y-%m-%d %H:%M UTC')"
+  arch_tag="$(uname -m 2>/dev/null || echo '?') · $(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+
+  write_sysinfo "$host" "$ip" "$os_pretty" "$kernel" "$virt" "$cpu_model ($cores vCPU)" "${ram_gb} GB" "$disk" "$tcp_cc" "$date_utc" "$arch_tag" \
+    > "$SYSINFO_FILE" || die "Не удалось записать $SYSINFO_FILE"
 
   cat "$SYSINFO_FILE"
+}
+
+write_sysinfo() {
+  local host="$1" ip="$2" os_pretty="$3" kernel="$4" virt="$5" cpu="$6" ram="$7" disk="$8" tcp_cc="$9" date_utc="${10}" arch_tag="${11}"
+  LC_ALL=C awk \
+    -v ver="$VERSION" -v theme="${THEME:-dark}" \
+    -v host="$host" -v ip="$ip" -v os="$os_pretty" -v kern="$kernel" -v virt="$virt" \
+    -v cpu="$cpu" -v ram="$ram" -v disk="$disk" -v tcp="$tcp_cc" -v dt="$date_utc" -v arch="$arch_tag" '
+    function c(s, k) { return k != "" ? "\033[" k "m" s "\033[0m" : s }
+    function rep(ch, n,   s, j) { s=""; for(j=0;j<n;j++) s=s ch; return s }
+    function vislen(s,   t) {
+      t = s; gsub(/\033\[[0-9;]*m/, "", t); gsub(/[\200-\277]/, "", t); return length(t)
+    }
+    function row(ico, ic, key, val, vc) {
+      printf "  %s %s %s\n", c(ico, ic), c(sprintf("%-8s :", key), dim), c(val, vc)
+    }
+    BEGIN {
+      W = 68
+      if (theme == "light") {
+        acc="1;38;2;73;86;177"; hi="1;38;2;31;35;40"; txt="38;2;31;35;40"; dim="38;2;108;116;130"
+        rule="38;2;204;208;218"; cyan="38;2;14;116;144"; okC="38;2;22;138;66"
+        viol="38;2;109;40;217"; teal="38;2;15;118;110"; warn="38;2;176;92;14"
+      } else {
+        acc="1;38;2;147;169;255"; hi="1;38;2;236;240;246"; txt="38;2;214;218;226"; dim="38;2;140;150;172"
+        rule="38;2;64;70;86"; cyan="38;2;86;206;232"; okC="38;2;92;224;125"
+        viol="38;2;196;156;255"; teal="38;2;86;220;186"; warn="38;2;242;190;76"
+      }
+      print "scriptest v" ver
+      hdrL = c("[scriptest]", acc) " " c("//", dim) " " c("система", hi)
+      hdrR = c(arch, dim)
+      gap = W - vislen(hdrL) - vislen(hdrR); if (gap < 2) gap = 2
+      print "  " hdrL rep(" ", gap) hdrR
+      print "  " c(rep("━", 14), acc) c(rep("─", W - 14), rule)
+      print ""
+      row("🖥", acc,  "Hostname", host, hi)
+      row("🌐", cyan, "IP",       ip,   hi)
+      row("🐧", okC,  "OS",       os,   txt)
+      row("⚙",  viol, "Kernel",   kern, txt)
+      row("📦", teal, "Virt",     virt, txt)
+      row("🔲", cyan, "CPU",      cpu,  hi)
+      row("📟", viol, "RAM",      ram,  hi)
+      row("💾", warn, "Disk /",   disk, hi)
+      row("📡", okC,  "TCP CC",   tcp,  txt)
+      row("🕒", dim,  "Date",     dt,   dim)
+    }'
 }
 
 # ----------------------------------------------------------------------------
@@ -2320,7 +2360,7 @@ write_verdict() {
     FNR==1 { src=FILENAME; sub(/^.*\//, "", src); sub(/\.txt$/, "", src) }
     { gsub(/\033\[[0-9;]*m/, "") }
     src=="sysinfo" && index($0, ":") {
-      sk=$0; sub(/[ \t]*:.*/, "", sk)
+      sk=$0; sub(/[ \t]*:.*/, "", sk); sub(/^[^A-Za-z]+/, "", sk)
       sv=$0; sub(/^[^:]*:[ \t]*/, "", sv)
       if (sv!="" && sv!="?" && sv!="unknown") sys[sk]=sv
     }
@@ -2659,7 +2699,7 @@ make_summary() {
     echo "# scriptest — отчёт"
     echo
     echo '```'
-    cat "$SYSINFO_FILE"
+    sed -E $'s/\033\\[[0-9;]*m//g' "$SYSINFO_FILE"
     echo '```'
     echo
     echo "## Тесты (общее время: $(format_duration "$TESTS_ELAPSED"))"

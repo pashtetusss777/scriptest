@@ -7,7 +7,7 @@ on:
     inputs:
       tag:
         description: Тег релиза
-        default: renderer-v9
+        default: renderer-v10
         required: true
 
 concurrency:

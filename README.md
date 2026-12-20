@@ -1,142 +1,183 @@
 <div align="center">
 
-<img src="docs/banner.svg" alt="scriptest — not just another server multi-script" width="760" />
+<img src="docs/banner.svg" alt="scriptest - not just another multi-script" width="760" />
 
 <br />
 
 [![CI](https://github.com/pashtetusss777/scriptest/actions/workflows/smoke.yml/badge.svg)](https://github.com/pashtetusss777/scriptest/actions/workflows/smoke.yml)
 
-*лень каждый раз гуглить 10 разных команд чтобы чекнуть vps, так что склеил всё в один bash-файл.*
+**English** | [Русский](#русский)
 
 </div>
 
 ---
 
-### запуск
+## Overview
 
-кидаешь одну строчку на сервер и всё:
+`scriptest` is a single-file Bash benchmark and audit script for Linux VPS, VDS, and dedicated servers. Run one command, pick the checks you need from the interactive menu (or pass CLI flags), and get clean terminal output plus ready-to-share PNG screenshots packed into a ZIP archive.
+
+## Quick Start
+
+Run directly over SSH:
 
 ```bash
 bash <(curl -sL https://raw.githubusercontent.com/pashtetusss777/scriptest/main/scriptest.sh)
 ```
 
-откроется менюшка. вводишь номера тестов через запятую (например `1,10,12`) или жмёшь готовый пресет:
+In the menu, enter test numbers separated by commas (e.g. `1,10,12`) or choose a preset:
 
-- `a` — все основные тесты (`2–9, 13`, без быстрых)
-- `f` — быстрый чек (`sysbench`, `steal`, `ram`, `net-quality`, ~30 сек)
-- `t` — набор для telegram (`1, 2, 3, 6, 7, 10, 13`)
-- `0` — вкл/выкл скриншоты и zip (если выкл — логи остаются на экране, никуда не сбрасывает пока сам не нажмёшь `enter` или `ctrl+c`)
-- `c` — тема скриншотов: чёрная / белая
-- `p` — анонимность (прячет ip-адреса из баннера, логов и скриншотов)
-- `u` — включить bbr + cake навсегда или вырубить ipv6 до ребута
+| Key | Flag | Description |
+|---|---|---|
+| `a` | `--all` | Core benchmark suite (tests 2-9 and 13, excluding quick tests) |
+| `f` | `--quick` | Fast check: `sysbench`, `steal`, `ram`, `net-quality` (~30 sec) |
+| `t` | `--telegram` | Telegram-oriented suite: `1, 2, 3, 6, 7, 10, 13` |
+| `0` | `--no-png` | Toggle PNG screenshots and ZIP archive on/off |
+| `c` | `--theme` | Switch screenshot theme between dark and light |
+| `p` | `--hide-ip` | Anonymity mode - masks public IPv4/IPv6 addresses in output, logs, and PNGs |
+| `u` | - | Utilities: persistent BBR + Cake toggle, temporary IPv6 disable |
 
-если меню лень открывать, можно сразу с флагами:
+Non-interactive run example:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pashtetusss777/scriptest/main/scriptest.sh -o scriptest.sh
 bash scriptest.sh --quick --hide-ip
 ```
 
----
+## Output & Screenshots
 
-### что получается на выходе
+Live test output streams directly to your terminal with a running timer. When screenshots are enabled, `scriptest` cleans ANSI clutter, renders crisp PNG cards (with `summary.png` first), and packs them into `report.zip`. When screenshots are disabled (`0` or `--no-png`), results stay on screen until you press `Enter` to return to the menu or `Ctrl+C` to exit.
 
-скрипт сам прогоняет выбранные тесты, чистит весь терминальный мусор/спиннеры, рисует png собственным бинарником `scriptest-render` (jetbrains mono уже внутри, системные шрифты не нужны) и пакует всё в `report.zip`. первым файлом идёт `summary.png` с общим баллом.
+![Server Summary](docs/summary.png)
 
-![summary](docs/summary.png)
-
-| `sysinfo` | `ipcheck` |
+| System Specs | IP Quality |
 |---|---|
-| ![sysinfo](docs/sysinfo.png) | ![ipcheck](docs/ipcheck.png) |
+| ![System Info](docs/sysinfo.png) | ![IP Check Place](docs/ipcheck.png) |
 
-| `ipregion` | `net-quality` |
+| IP Region | Network Quality |
 |---|---|
-| ![ipregion](docs/ipregion.png) | ![net-quality](docs/net-quality.png) |
-
----
+| ![IP Region](docs/ipregion.png) | ![Network Quality](docs/net-quality.png) |
 
 <details>
-<summary><b>что за тесты внутри (13 шт)</b></summary>
+<summary><b>Included Tests (13)</b></summary>
 
-| # | id | что делает |
+| # | ID | Description |
 |---:|---|---|
-| 1 | `sysbench` | однопоток cpu, событий/с |
-| 2 | `ipcheck` | [ip.check.place](https://ip.check.place) — блокировки ip зарубежными сервисами (отдельно ipv4 и ipv6, без рекламы) |
-| 3 | `ipregion` | какой регион сайты видят по ip |
-| 4 | `dpi` | блокировки по dpi (для рф-серверов) |
-| 5 | `insta` | чек аудио в instagram |
-| 6 | `speed-ru` | скорость к рф-провайдерам (`bench.tlab.pw`) |
-| 7 | `speed-world` | скорость к зарубежным (`bench.sh`, фоллбек `speed.tlab.pw`) |
-| 8 | `yabs` | диск 4k, сеть iperf3, geekbench ([yabs.sh](https://yabs.sh)) |
-| 9 | `geocheck` | [geocheck.ing](https://geocheck.ing) — геолокация ip, длинный вывод режется на 2–3 png |
-| 10 | `steal` | 5 сек по `/proc/stat` — среднее, пик и спарклайн cpu steal |
-| 11 | `ram` | чтение/запись памяти через sysbench (1 поток, блок 32 миб) |
-| 12 | `net-quality` | 14 узлов (eu/ru/us/asia) с флагами: пинг, разброс, джиттер, потери, 4-поточный down/up и буферблоат |
-| 13 | `rkn` | [censorcheck.tlab.pw](https://censorcheck.tlab.pw) — проверки ркн и тспу |
+| 1 | `sysbench` | Single-thread CPU benchmark (events/sec) |
+| 2 | `ipcheck` | [IP.Check.Place](https://ip.check.place) - IP reputation and service blocks (separate IPv4/IPv6 reports, no sponsor spam) |
+| 3 | `ipregion` | Detected IP country/region across web services |
+| 4 | `dpi` | DPI filtering check (for RU servers) |
+| 5 | `insta` | Instagram audio availability check |
+| 6 | `speed-ru` | Speed test to Russian providers (`bench.tlab.pw`) |
+| 7 | `speed-world` | Speed test to international providers (`bench.sh`, fallback `speed.tlab.pw`) |
+| 8 | `yabs` | Disk 4K IOPS, iperf3 network, Geekbench ([YABS](https://yabs.sh)) |
+| 9 | `geocheck` | [GeoCheck](https://geocheck.ing) IP geolocation (long reports split cleanly into 2-3 PNGs) |
+| 10 | `steal` | 5-second `/proc/stat` CPU steal profile (average, peak, sparkline, busy/iowait/idle) |
+| 11 | `ram` | Sequential RAM read/write via `sysbench` (1 thread, 32 MiB blocks) |
+| 12 | `net-quality` | 14 global mirrors with country flags: RTT, jitter, packet loss, 4-stream HTTPS down/up, bufferbloat |
+| 13 | `rkn` | [CensorCheck TLAB](https://censorcheck.tlab.pw) - RKN/TSPU blocking check |
 
 </details>
 
 <details>
-<summary><b>флаги командной строки</b></summary>
+<summary><b>CLI Flags</b></summary>
 
-| флаг | зачем |
+| Flag | Description |
 |---|---|
-| `-a`, `--all` | все основные тесты (в терминале спросит про bbr) |
-| `-f`, `--quick` | быстрый набор (`sysbench,steal,ram,net-quality`) |
-| `--telegram` | telegram-набор (`sysbench,ipcheck,ipregion,speed-ru,speed-world,steal,rkn`) |
-| `-o`, `--only <ids>` | только указанные тесты, напр. `--only sysbench,net-quality` |
-| `-s`, `--skip <ids>` | пропустить тесты, напр. `--skip yabs,geocheck` |
-| `-l`, `--list` | вывести список id тестов |
-| `-t`, `--theme dark\|light` | чёрная (дефолт) или белая тема png |
-| `--hide-ip`, `--anon` | скрыть ip-адреса в выводе, логах и скриншотах |
-| `--no-png` | только `.txt` и `summary.md`, без png и zip |
-| `--no-zip` | оставить папку с png без архива |
-| `--workdir <dir>` | своя пустая папка под отчёт |
-| `--strict` | вернуть код `1`, если хоть один тест упал, пропущен или `PARTIAL` |
-| `--banner` / `-h` / `-v` | баннер / справка / версия |
+| `-a`, `--all` | Run all core tests (asks about BBR in interactive terminals) |
+| `-f`, `--quick` | Run `sysbench,steal,ram,net-quality` |
+| `--telegram` | Run `sysbench,ipcheck,ipregion,speed-ru,speed-world,steal,rkn` |
+| `-o`, `--only <ids>` | Run only listed test IDs (comma-separated) |
+| `-s`, `--skip <ids>` | Skip listed test IDs |
+| `-l`, `--list` | Print all test IDs and exit |
+| `-t`, `--theme dark\|light` | Screenshot theme (`dark` by default) |
+| `--hide-ip`, `--anon` | Mask public IPv4/IPv6 addresses in banner, logs, and PNGs |
+| `--no-png` | Save `.txt` logs and `summary.md` only (no PNG/ZIP) |
+| `--no-zip` | Keep PNGs in the output directory without creating a ZIP |
+| `--workdir <dir>` | Custom empty directory for report output |
+| `--strict` | Exit with code `1` if any test fails, is skipped, or ends `PARTIAL` |
+| `--banner`, `-h`, `-v` | Show banner / help / version |
 
 </details>
 
 <details>
-<summary><b>как считается оценка (если интересно)</b></summary>
+<summary><b>Grading Scale</b></summary>
 
-шкала `A+ = 6, A = 5, B = 4, C = 3, D = 2, F = 1`, итог — округлённое среднее по доступным категориям (для `A+` нужны все `A+`).
+Grades map to `A+ = 6, A = 5, B = 4, C = 3, D = 2, F = 1`. The overall grade is the rounded average across measured categories (`A+` requires every measured category to score `A+`).
 
-| метрика | A+ | A | B | C | D |
+| Metric | A+ | A | B | C | D |
 |---|---:|---:|---:|---:|---:|
-| sysbench, событий/с | 5000 | 3500 | 2000 | 1000 | 500 |
-| geekbench 4 / 5 / 6 (single) | 7000 / 2200 / 3000 | 5500 / 1600 / 2200 | 4000 / 1100 / 1500 | 2500 / 700 / 1000 | 1200 / 350 / 500 |
-| средний cpu steal, до | 0,5% | 1% | 3% | 5% | 10% |
-| диск 4k, iops | 100k | 50k | 20k | 10k | 3k |
-| сеть, мбит/с | 2000 | 900 | 500 | 200 | 50 |
-| джиттер, мс до | 1 | 3 | 8 | 15 | 30 |
-| потери, до | 0% | 0% | 0% | 10% | 20% |
-| ip ok, % | 100% | 95% | 85% | 70% | 50% |
-| dnsbl, до | 0 | 0 | 1 | 3 | 5 |
+| `sysbench` CPU (events/s) | 5000 | 3500 | 2000 | 1000 | 500 |
+| Geekbench 4 / 5 / 6 (single) | 7000 / 2200 / 3000 | 5500 / 1600 / 2200 | 4000 / 1100 / 1500 | 2500 / 700 / 1000 | 1200 / 350 / 500 |
+| Avg CPU Steal (max) | 0.5% | 1% | 3% | 5% | 10% |
+| Disk 4K IOPS (min R/W) | 100k | 50k | 20k | 10k | 3k |
+| Network speed (Mbps) | 2000 | 900 | 500 | 200 | 50 |
+| Jitter (max ms) | 1 | 3 | 8 | 15 | 30 |
+| Packet loss (max) | 0% | 0% | 0% | 10% | 20% |
+| IP checks passed | 100% | 95% | 85% | 70% | 50% |
+| DNSBL listings (max) | 0 | 0 | 1 | 3 | 5 |
 
 </details>
 
 <details>
-<summary><b>мелочи, ос и сборка</b></summary>
+<summary><b>Supported OS, Limits & Development</b></summary>
 
-- **ос:** ubuntu, debian, almalinux, rocky, centos, fedora, rhel, arch, opensuse, alpine (`x86_64` и `arm64`). зависимости ставятся сами, для пакетов и bbr нужен `root`/`sudo`.
-- **arch:** `sysbench` живёт в aur, поэтому `sysbench` и `ram` там пропускаются.
-- **ipv6:** отключается только до перезагрузки (специально, чтобы случайно не отпилить себе доступ навсегда), из ipv6 ssh-сессии отключить не даст.
-- **рендерер:** качается один статический бинарник из релизов, проверяется sha256. лимит картинки: до 8 миб и 1500 строк (120 кол. текст / 192 таблицы).
-- **локальная проверка:**
+- **OS & Arch:** Ubuntu, Debian, AlmaLinux, Rocky Linux, CentOS, Fedora, RHEL, Arch, openSUSE, Alpine (`x86_64` and `arm64`). Package installation and BBR/IPv6 utilities require `root` or `sudo`.
+- **Arch Linux:** `sysbench` is AUR-only, so `sysbench` and `ram` tests are skipped automatically.
+- **IPv6 utility:** Disabling IPv6 lasts only until reboot and refuses to run inside an IPv6 SSH session.
+- **PNG Limits:** Up to 8 MiB input and 1500 wrapped rows (120 cols text / 192 cols wide tables).
+- **Local tests:**
   ```bash
   bash -n scriptest.sh
   bash tests/smoke.sh
   cd renderer && go test ./...
   ```
-  ci гоняет тесты рендерера на ubuntu `x86_64` и дымовые тесты на `x86_64` и `arm64`.
+  CI runs renderer unit tests on Ubuntu `x86_64` and smoke tests on both `x86_64` and `arm64`.
 
 </details>
 
 ---
 
+## Русский
+
+### Описание
+
+`scriptest` - однофайловый Bash-скрипт для комплексной проверки Linux-серверов (VPS, VDS, Dedicated). Запускается одной командой, сам ставит недостающие пакеты, выводит чистые логи в терминал и собирает аккуратные PNG-скриншоты в `report.zip`.
+
+### Быстрый старт
+
+```bash
+bash <(curl -sL https://raw.githubusercontent.com/pashtetusss777/scriptest/main/scriptest.sh)
+```
+
+В меню укажите номера тестов через запятую (например `1,10,12`) или выберите пункт:
+
+| Клавиша | Флаг | Описание |
+|---|---|---|
+| `a` | `--all` | Все основные тесты (2-9 и 13, без быстрых) |
+| `f` | `--quick` | Быстрый прогон: `sysbench`, `steal`, `ram`, `net-quality` (~30 сек) |
+| `t` | `--telegram` | Набор для Telegram: `1, 2, 3, 6, 7, 10, 13` |
+| `0` | `--no-png` | Включить или выключить скриншоты и ZIP |
+| `c` | `--theme` | Переключить тему скриншотов (чёрная / белая) |
+| `p` | `--hide-ip` | Анонимность - скрывает публичные IPv4/IPv6 в выводе, логах и PNG |
+| `u` | - | Утилиты: BBR + Cake (навсегда) и отключение IPv6 (до перезагрузки) |
+
+Пример запуска без меню:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pashtetusss777/scriptest/main/scriptest.sh -o scriptest.sh
+bash scriptest.sh --quick --hide-ip
+```
+
+### Результаты
+
+- Со скриншотами скрипт собирает `summary.png` и отдельные PNG по каждому тесту в `report.zip`, затем показывает время выполнения и путь к архиву.
+- Без скриншотов (`0` или `--no-png`) вывод остаётся на экране, а скрипт ждёт `Enter` для возврата в меню или `Ctrl+C` для выхода.
+- Поддерживаются Ubuntu, Debian, AlmaLinux, Rocky Linux, CentOS, Fedora, RHEL, Arch, openSUSE и Alpine (`x86_64`, `arm64`). В Arch тесты `sysbench` и `ram` пропускаются, так как `sysbench` доступен только в AUR.
+
+---
+
 <div align="center">
 
-<sub>mit · встроенный шрифт jetbrains mono по sil ofl 1.1 (<a href="renderer/fonts/OFL.txt">OFL.txt</a>)</sub>
+<sub>MIT License - Embedded JetBrains Mono font under SIL OFL 1.1 (<a href="renderer/fonts/OFL.txt">renderer/fonts/OFL.txt</a>)</sub>
 
 </div>

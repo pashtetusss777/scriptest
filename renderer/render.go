@@ -314,12 +314,12 @@ func (r *renderer) drawCellFg(buf []byte, y int, x float64, baseline int, c cell
 	if c.flag == flagSpacer {
 		return
 	}
-	if c.flag >= flagCF {
+	if c.flag >= flagCF && c.flag < iconBase {
 		r.drawRectFlag(buf, y, x, baseline, c.flag)
 		return
 	}
 	hasChar := c.char != ' ' && c.char != 0
-	if !hasChar && !c.underline && !c.strike {
+	if c.flag < iconBase && !hasChar && !c.underline && !c.strike {
 		return
 	}
 	x0 := int(math.Round(x))
@@ -336,6 +336,10 @@ func (r *renderer) drawCellFg(buf []byte, y int, x float64, baseline int, c cell
 			back = bg
 		}
 		fg = mix(fg, back, 0.45)
+	}
+	if c.flag >= iconBase {
+		r.drawVectorIcon(buf, y, x, baseline, c.flag, fg)
+		return
 	}
 	if hasChar {
 		g := r.body.glyph(c.char)

@@ -153,14 +153,16 @@ func layout(r io.Reader, t theme, version string) ([][]cell, int, error) {
 			}
 			ch, size := utf8.DecodeRuneInString(line)
 			line = line[size:]
-			flag := flagNone
-			if ch == 0x2601 {
-				flag = flagCF
-			} else if ch >= 0x1f1e6 && ch <= 0x1f1ff && len(line) > 0 {
-				nextCh, nextSz := utf8.DecodeRuneInString(line)
-				if fc := lookupFlag(ch, nextCh); fc != flagNone {
-					line = line[nextSz:]
-					flag = fc
+			flag := lookupIcon(ch)
+			if flag == flagNone {
+				if ch == 0x2601 {
+					flag = flagCF
+				} else if ch >= 0x1f1e6 && ch <= 0x1f1ff && len(line) > 0 {
+					nextCh, nextSz := utf8.DecodeRuneInString(line)
+					if fc := lookupFlag(ch, nextCh); fc != flagNone {
+						line = line[nextSz:]
+						flag = fc
+					}
 				}
 			}
 			if flag != flagNone {

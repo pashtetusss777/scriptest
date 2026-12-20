@@ -280,8 +280,10 @@ SH
   OUT="$scratch/virt-out"
   curl() { return 1; }
   PATH="$fake:$PATH" setup_workdir >/dev/null
-  grep -qxF 'Virt     : none' "$OUT/sysinfo.txt" && ! grep -qxF '?' "$OUT/sysinfo.txt"
-) || die "sysinfo.txt испортил строку Virt при systemd-detect-virt=none."
+  plain_sys="$(sed -E $'s/\033\\[[0-9;]*m//g' "$OUT/sysinfo.txt")"
+  grep -qF 'Virt     : none' <<< "$plain_sys" && ! grep -qxF '?' <<< "$plain_sys" &&
+    grep -qF '🔲' "$OUT/sysinfo.txt" && grep -qF '📟' "$OUT/sysinfo.txt" && grep -qF '💾' "$OUT/sysinfo.txt"
+) || die "sysinfo.txt испортил строку Virt или потерял иконки."
 ipcheck_stub="$scratch/ipcheck-stub.sh"
 cat > "$ipcheck_stub" <<'SH'
 #!/bin/bash
@@ -529,7 +531,7 @@ timeout 5 bash -c 'source ./scriptest.sh; printf "DROP\n\033[999999999AOK_FAST\n
   OUT="$scratch/anon-out"
   curl() { die "При HIDE_IP=1 setup_workdir не должен дёргать внешний IP."; }
   setup_workdir >/dev/null
-  grep -qxF 'IP       : ***.***.***.***' "$OUT/sysinfo.txt"
+  sed -E $'s/\033\\[[0-9;]*m//g' "$OUT/sysinfo.txt" | grep -qF 'IP       : ***.***.***.***'
 ) || die "Режим анонимности (HIDE_IP) не скрыл IP или испортил обычные данные."
 printf '%s\n' 'if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then' |
   sed 's/-t 1 \&\& //' | grep -qF 'if [[ -z "${NO_COLOR:-}" ]]; then' ||

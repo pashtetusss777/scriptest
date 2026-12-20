@@ -129,6 +129,12 @@ func TestLayoutFlags(t *testing.T) {
 	if err != nil || len(rows) != 2 || len(rows[0]) != columns-1 || rows[1][0].flag != flagDE || rows[1][1].flag != flagSpacer {
 		t.Fatalf("перенос флага на границе сломан: err=%v rows=%d", err, len(rows))
 	}
+	// Векторные иконки sysinfo (включая вариант с variation selector U+FE0F).
+	rows, cols, err = layout(strings.NewReader("🔲 📟 💾 🖥\ufe0f ⚙\ufe0f\n"), dark, "")
+	if err != nil || cols != 14 || rows[0][0].flag != iconCPU || rows[0][3].flag != iconRAM ||
+		rows[0][6].flag != iconDisk || rows[0][9].flag != iconHost || rows[0][12].flag != iconKernel {
+		t.Fatalf("иконки sysinfo разобраны неверно: cols=%d err=%v", cols, err)
+	}
 }
 
 func TestLayoutEmpty(t *testing.T) {
