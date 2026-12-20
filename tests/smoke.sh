@@ -477,19 +477,21 @@ ensure_renderer && [[ -x "$RENDER_BIN" ]] || die "Не удалось подго
     [[ "$*" != *sin-speed* ]] || return 2
     printf '64 bytes from test time=4.0 ms\n64 bytes from test time=6.0 ms\n2 packets transmitted, 2 received\n'
   }
+  curl() { return 1; }
   head() {
     if [[ "$*" == '-n 1 /proc/stat' ]]; then
       sample=$(( ${sample:-0}+1 ))
       echo "cpu $((sample*98)) 0 0 0 0 0 0 $((sample*2)) 0 0"
     else command head "$@"; fi
   }
-  export -f sysbench ping head
+  export -f sysbench ping curl head
   render_pngs sysinfo.txt
   for id in "${SELECTED[@]}"; do run_test_by_id "$id"; done
   make_verdict
   [[ "$TESTS_OK" == 3 && "${TEST_STATUSES[net-quality]}" == PARTIAL ]] || exit 1
   grep -qF 'CPU Steal: 2.00%' "$OUT/steal.txt" || exit 1
-  grep -qF 'RTT 5.00 ms  jitter 2.00 ms  loss 0.0%' "$OUT/net-quality.txt" || exit 1
+  grep -qF 'Мин. RTT 5.00 мс' "$OUT/net-quality.txt" &&
+    grep -qF 'джиттер 2.00 мс · потери 0.0% · узлов 13/14' "$OUT/net-quality.txt" || exit 1
   grep -qF 'Чтение 8523 МиБ/с' "$OUT/summary.txt" || exit 1
   grep -qF 'категорий: 2/4' "$OUT/summary.txt" || exit 1
   make_summary
@@ -523,18 +525,42 @@ Multi Core      | 13590
 LOG
   make_verdict
   [[ "$TESTS_OK" == 4 && ! -e "$OUT/summary.png" ]] || exit 1
-  grep -qF '101300 / 101600 IOPS' "$OUT/summary.txt" &&
+  grep -qF '101.3k / 101.6k IOPS' "$OUT/summary.txt" &&
     grep -qF '↓ 900.0  ↑ 1610.0' "$OUT/summary.txt" &&
     grep -qF 'пройдено 2 из 3' "$OUT/summary.txt" &&
-    grep -qF 'GB4  4499 / 13590' "$OUT/summary.txt" || exit 1
-  card_check="$scratch/summary.card"
-  write_verdict "$card_check" >/dev/null
-  grep -qF 'hw=AMD EPYC 9654 (2 vCPU) · 4 GB RAM · 80G · Ubuntu 24.04 · BBR' "$card_check" &&
-    grep -qF $'rkn=26\t2\t1\t29' "$card_check" || exit 1
+    grep -qF 'GB4 4499 / 13590' "$OUT/summary.txt" &&
+    grep -qF 'AMD EPYC 9654 (2 vCPU) · 4 GB · 80G' "$OUT/summary.txt" &&
+    grep -qF '26/29 доступно' "$OUT/summary.txt" &&
+    grep -qF '2 блок' "$OUT/summary.txt" || exit 1
   RESULTS=('yabs|FAILED|00:00:20' 'ipcheck|SKIPPED|—' 'speed-world|FAILED|00:00:01')
   collect_results
   write_verdict | grep -qF 'Недостаточно данных'
 ) || die "Оценки по YABS, IPQuality или недоступным данным неверны."
+(
+  # Проверяем dnf_install: ретрай по IPv4 и вывод причины ошибки при сбое.
+  PKG=dnf; SUDO=""
+  fake="$scratch/fakednf"
+  mkdir -p "$fake" || exit 1
+  cat > "$fake/dnf" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$SMOKE_DIR/dnf-calls"
+case " $* " in
+  *" --setopt=ip_resolve=4 "*) exit 0 ;;
+  *) printf 'Error: Failed to download metadata\n' >&2; exit 1 ;;
+esac
+SH
+  chmod +x "$fake/dnf" || exit 1
+  PATH="$fake:$PATH" dnf_install "test zip" zip || exit 1
+  grep -qF -- '--setopt=timeout=15' "$scratch/dnf-calls" &&
+    grep -qF -- '--setopt=ip_resolve=4' "$scratch/dnf-calls" || exit 1
+  cat > "$fake/dnf" <<'SH'
+#!/bin/sh
+printf 'Error: No match for argument: zip\n' >&2
+exit 1
+SH
+  ! PATH="$fake:$PATH" dnf_install "test zip" zip &&
+    [[ "$PKG_ERR" == *'No match for argument: zip'* ]]
+) || die "dnf_install не повторил по IPv4 или потерял сообщение об ошибке."
 if [[ -n "${GITHUB_ACTIONS:-}" && -z "${SCRIPTEST_RENDER:-}" && -z "$RENDER_DIR" ]]; then
   die "CI не скачал рендерер."
 fi

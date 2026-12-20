@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.4.4"
+VERSION="0.4.5"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -121,7 +121,7 @@ TESTS=(
   "geocheck|GeoCheck — геолокация IP|300"
   "steal|CPU Steal — время ожидания процессора у гипервизора|15"
   "ram|RAM — чтение и запись памяти|30"
-  "net-quality|Network Quality — задержка, джиттер и потери|45"
+  "net-quality|Network Quality — скорость, пинг, джиттер и потери|120"
   "rkn|censorcheck.tlab.pw — проверка блокировок РКН и ТСПУ|300"
 )
 
@@ -403,6 +403,65 @@ detect_pkg() {
   fi
 }
 
+PKG_ERR=""
+
+pkg_run() {
+  local label="$1" limit="$2"; shift 2
+  local log rc=0 pid start=$SECONDS elapsed i=0 frames n tty=0
+  local -a cmd=("$@")
+  PKG_ERR=""
+  log="$(mktemp)" || return 1
+  if command -v timeout >/dev/null 2>&1; then
+    if timeout_has_k; then cmd=(timeout -k 10 "$limit" "${cmd[@]}")
+    else cmd=(timeout "$limit" "${cmd[@]}"); fi
+  fi
+  [ -t 1 ] && tty=1
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *UTF-8*|*utf-8*|*UTF8*|*utf8*) frames="⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" ;;
+    *)                             frames="|/-\\" ;;
+  esac
+  n=${#frames}
+  "${cmd[@]}" </dev/null >"$log" 2>&1 &
+  pid=$!
+  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -f -- "$log"; [ -t 1 ] && printf "\r\033[2K"; exit 130' INT TERM
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( tty )); then
+      elapsed=$((SECONDS - start))
+      printf '\r\033[2K  %b%s%b %s  %b%02d:%02d%b' \
+        "${C_WHITE}${C_BOLD}" "${frames:i%n:1}" "${C_RESET}" \
+        "$label" "${C_DIM}" "$((elapsed / 60))" "$((elapsed % 60))" "${C_RESET}"
+      i=$((i + 1))
+    fi
+    sleep 0.2
+  done
+  wait "$pid" || rc=$?
+  trap - INT TERM
+  if (( tty )); then printf '\r\033[2K'; fi
+  if (( rc != 0 )); then
+    PKG_ERR="$(awk 'NF {last=$0} END {print last}' "$log" 2>/dev/null || true)"
+    if (( rc == 124 || rc == 137 )) && [ -z "$PKG_ERR" ]; then PKG_ERR="таймаут (${limit}с)"; fi
+  fi
+  rm -f -- "$log"
+  return "$rc"
+}
+
+dnf_install() {
+  local label="$1"; shift
+  local -a opts=(-y --setopt=timeout=15 --setopt=skip_if_unavailable=true)
+  # На AlmaLinux/Rocky/RHEL 9–10 epel-cisco-openh264 часто недоступен и тормозит dnf.
+  if grep -qs '^\[epel-cisco-openh264\]' /etc/yum.repos.d/*.repo 2>/dev/null; then
+    opts+=(--disablerepo=epel-cisco-openh264)
+  fi
+  if pkg_run "$label" 120 $SUDO "$PKG" install "${opts[@]}" "$@"; then
+    return 0
+  fi
+  # На VPS с битым IPv6 зеркала dnf зависают до таймаута — повторяем по IPv4.
+  if [[ "$PKG" == dnf ]]; then
+    pkg_run "$label (IPv4)" 120 $SUDO "$PKG" install "${opts[@]}" --setopt=ip_resolve=4 "$@" && return 0
+  fi
+  return 1
+}
+
 install_deps() {
   local cmd pkg id need_sysbench=0
   local -a commands=(curl timeout) need=() install=()
@@ -432,9 +491,13 @@ install_deps() {
   done
   [[ "$PKG" == pacman ]] && need_sysbench=0
   (( ${#need[@]} || need_sysbench )) || return 0
+  if [ -n "$SUDO" ]; then
+    $SUDO -v || warn "Не удалось получить права sudo для установки пакетов."
+  fi
   case "$PKG" in
     apt) install=(apt-get install -y)
-      $SUDO apt-get update -y >/dev/null 2>&1 || warn "Не удалось обновить индекс apt." ;;
+      pkg_run "Обновляю индекс apt" 120 $SUDO apt-get update -y ||
+        warn "Не удалось обновить индекс apt${PKG_ERR:+: $PKG_ERR}." ;;
     dnf|yum) install=("$PKG" install -y) ;;
     pacman) install=(pacman -S --noconfirm --needed) ;;
     zypper) install=(zypper --non-interactive install) ;;
@@ -443,13 +506,29 @@ install_deps() {
   esac
   if (( ${#need[@]} )); then
     info "Устанавливаю зависимости: ${need[*]}"
-    $SUDO "${install[@]}" "${need[@]}" >/dev/null 2>&1 || warn "Не удалось установить часть пакетов через $PKG."
+    if [[ "$PKG" == dnf || "$PKG" == yum ]]; then
+      dnf_install "Устанавливаю: ${need[*]}" "${need[@]}" ||
+        warn "Не удалось установить ${need[*]} через $PKG${PKG_ERR:+: $PKG_ERR}."
+    else
+      pkg_run "Устанавливаю: ${need[*]}" 180 $SUDO "${install[@]}" "${need[@]}" ||
+        warn "Не удалось установить часть пакетов через $PKG${PKG_ERR:+: $PKG_ERR}."
+    fi
   fi
   if (( need_sysbench )); then
     if [[ "$PKG" == dnf || "$PKG" == yum ]]; then
-      $SUDO "${install[@]}" epel-release >/dev/null 2>&1 || true
+      if ! rpm -q epel-release >/dev/null 2>&1; then
+        info "Подключаю репозиторий EPEL для sysbench..."
+        dnf_install "Подключаю EPEL" epel-release ||
+          warn "Не удалось подключить EPEL${PKG_ERR:+: $PKG_ERR}."
+      fi
+      info "Устанавливаю зависимость: sysbench"
+      dnf_install "Устанавливаю: sysbench" sysbench ||
+        warn "Не удалось установить sysbench${PKG_ERR:+: $PKG_ERR}."
+    else
+      info "Устанавливаю зависимость: sysbench"
+      pkg_run "Устанавливаю: sysbench" 180 $SUDO "${install[@]}" sysbench ||
+        warn "Не удалось установить sysbench${PKG_ERR:+: $PKG_ERR}."
     fi
-    $SUDO "${install[@]}" sysbench >/dev/null 2>&1 || warn "Не удалось установить sysbench."
   fi
 }
 
@@ -482,14 +561,14 @@ ensure_renderer() {
   case "$os/$arch" in
     Linux/x86_64)
       asset=scriptest-render-linux-amd64
-      hash=6c4980f07d06916df40818bc13cea9b74ad138356e65a2676c73f01622007711 ;;
+      hash=22ae0744ee9b678c69bb33d684f68dbf79970119a61c8b65857b5bc7fe3aed06 ;;
     Linux/aarch64|Linux/arm64)
       asset=scriptest-render-linux-arm64
-      hash=310ce2dbecde49cd07fbabda9657dbaeb46db9eeb4dc6f0dd15b01d8ed57b81f ;;
+      hash=7157b0d96bc18727c2b8dffdb39e0dc643b3af604040ec610fee0f2696cad737 ;;
     *) warn "Нет рендерера для $os/$arch. Оставлю текстовые логи."; return 1 ;;
   esac
   RENDER_DIR="$(mktemp -d)" || return 1
-  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v5/$asset"
+  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v6/$asset"
   info "Готовлю рендерер ($os/$arch)..."
   if ! curl -fsSL --retry 1 --max-time 120 "$url" -o "$RENDER_DIR/render"; then
     cleanup_renderer
@@ -1021,31 +1100,486 @@ bench_ram() {
 
 bench_quality() {
   export LC_ALL=C
-  local node host city replies=0 raw
-  for node in fsn1:Фалькенштайн ash:Ашберн sin:Сингапур; do
-    host="${node%:*}-speed.hetzner.com"
-    city="${node#*:}"
-    # Код ping зависит от реализации. Потери считаем по числу отправленных пакетов.
-    raw="$(ping -n -c 10 -i 0.3 -W 2 "$host" 2>&1)" || true
-    if awk -v city="$city" '
-      /packets transmitted/ {sent=$1; got=$4}
-      /bytes from/ && match($0,/time[=<][0-9.]+/) {
-        t=substr($0,RSTART+5,RLENGTH-5)+0
-        if(n) jitter+=(t>last ? t-last : last-t)
-        last=t; sum+=t; n++
-      }
-      END {
-        if(!sent || got<2 || n!=got || got>sent) exit 1
-        printf "  %s  RTT %.2f ms  jitter %.2f ms  loss %.1f%%\n",city,sum/n,jitter/(n-1),100*(sent-got)/sent
-      }' <<< "$raw"; then
-      replies=$((replies+1))
-    else
-      printf '  %s  N/A · недостаточно ответов (%s)\n' "$city" "$host"
+  local theme="${THEME:-dark}" start=$SECONDS dir total replies=0 i idx
+  local -a mirrors=(
+    "··|Cloudflare|cf-anycast|speed.cloudflare.com|https://speed.cloudflare.com/__down?bytes=25000000|https://speed.cloudflare.com/__up"
+    "PL|Варшава|waw-vultr|waw-pl-ping.vultr.com|https://waw-pl-ping.vultr.com/vultr.com.100MB.bin|"
+    "DE|Франкфурт|fra-vultr|fra-de-ping.vultr.com|https://fra-de-ping.vultr.com/vultr.com.100MB.bin|"
+    "DE|Фалькенштайн|fsn-hetz|fsn1-speed.hetzner.com|https://fsn1-speed.hetzner.com/100MB.bin|"
+    "NL|Амстердам|ams-vultr|ams-nl-ping.vultr.com|https://ams-nl-ping.vultr.com/vultr.com.100MB.bin|"
+    "FI|Хельсинки|hel-hetz|hel1-speed.hetzner.com|https://hel1-speed.hetzner.com/100MB.bin|"
+    "SE|Стокгольм|sto-vultr|sto-se-ping.vultr.com|https://sto-se-ping.vultr.com/vultr.com.100MB.bin|"
+    "GB|Лондон|lon-vultr|lon-gb-ping.vultr.com|https://lon-gb-ping.vultr.com/vultr.com.100MB.bin|"
+    "RU|СПб|spb-selectel|speedtest.selectel.ru|https://speedtest.selectel.ru/100MB|"
+    "RU|Москва|msk-yandex|mirror.yandex.ru|https://mirror.yandex.ru/ubuntu/ls-lR.gz|"
+    "US|Нью-Йорк|nyc-vultr|nj-us-ping.vultr.com|https://nj-us-ping.vultr.com/vultr.com.100MB.bin|"
+    "US|Ашберн|ash-hetzner|ash-speed.hetzner.com|https://ash-speed.hetzner.com/100MB.bin|"
+    "SG|Сингапур|sin-hetzner|sin-speed.hetzner.com|https://sin-speed.hetzner.com/100MB.bin|"
+    "JP|Токио|tok-vultr|hnd-jp-ping.vultr.com|https://hnd-jp-ping.vultr.com/vultr.com.100MB.bin|"
+  )
+  total=${#mirrors[@]}
+  dir="$(mktemp -d)" || return 1
+
+  # Фаза 1: параллельный замер RTT, джиттера, потерь и выборки для спарклайна.
+  for ((i=0; i<total; i++)); do
+    (
+      IFS='|' read -r cc city tag host dl ul <<< "${mirrors[$i]}"
+      raw="$(ping -n -c 10 -i 0.25 -W 2 "$host" 2>&1)" || true
+      parsed="$(awk '
+        /packets transmitted/ {sent=$1; got=$4}
+        /bytes from/ && match($0, /time[=<][0-9.]+/) {
+          t=substr($0, RSTART+5, RLENGTH-5)+0
+          if (n) jitter += (t>last ? t-last : last-t)
+          if (!n || t<mn) mn=t
+          last=t; sum+=t; n++
+          s = (s=="" ? sprintf("%.2f", t) : s "," sprintf("%.2f", t))
+        }
+        END {
+          if (!sent || got<2 || n!=got || got>sent) exit 1
+          printf "%.2f\t%.2f\t%.2f\t%.1f\t%s\ticmp\n", sum/n, mn, jitter/(n-1), 100*(sent-got)/sent, s
+        }' <<< "$raw")" || parsed=""
+      if [ -z "$parsed" ]; then
+        raw="$(ping -n -c 5 -W 2 "$host" 2>&1)" || true
+        parsed="$(awk '
+          /packets transmitted/ {sent=$1; got=$4}
+          /bytes from/ && match($0, /time[=<][0-9.]+/) {
+            t=substr($0, RSTART+5, RLENGTH-5)+0
+            if (n) jitter += (t>last ? t-last : last-t)
+            if (!n || t<mn) mn=t
+            last=t; sum+=t; n++
+            s = (s=="" ? sprintf("%.2f", t) : s "," sprintf("%.2f", t))
+          }
+          END {
+            if (!sent || got<2 || n!=got || got>sent) exit 1
+            printf "%.2f\t%.2f\t%.2f\t%.1f\t%s\ticmp\n", sum/n, mn, jitter/(n-1), 100*(sent-got)/sent, s
+          }' <<< "$raw")" || parsed=""
+      fi
+      if [ -z "$parsed" ] && command -v curl >/dev/null 2>&1; then
+        tlog=""
+        for _ in 1 2 3 4 5 6; do
+          tc="$(curl -sS -o /dev/null --connect-timeout 2 --max-time 2 -w '%{time_connect}' "https://$host/" 2>/dev/null || true)"
+          tlog+="$tc"$'\n'
+        done
+        parsed="$(awk '
+          /^[0-9.]+$/ && $1+0 > 0 {
+            t=$1*1000
+            if (n) jitter += (t>last ? t-last : last-t)
+            if (!n || t<mn) mn=t
+            last=t; sum+=t; n++
+            s = (s=="" ? sprintf("%.2f", t) : s "," sprintf("%.2f", t))
+          }
+          END {
+            if (n<2) exit 1
+            printf "%.2f\t%.2f\t%.2f\t%.1f\t%s\ttcp\n", sum/n, mn, jitter/(n-1), 100*(6-n)/6, s
+          }' <<< "$tlog")" || parsed=""
+      fi
+      if [ -n "$parsed" ]; then
+        printf 'OK\t%d\t%s\n' "$i" "$parsed" > "$dir/p-$i"
+      else
+        printf 'NA\t%d\n' "$i" > "$dir/p-$i"
+      fi
+    ) &
+  done
+  wait
+
+  local -a ok_idx=() na_idx=() ok_avg=() ok_min=() ok_jit=() ok_loss=() ok_samp=() ok_meth=()
+  local st r_idx r_avg r_min r_jit r_loss r_samp r_meth
+  while IFS=$'\t' read -r st r_idx r_avg r_min r_jit r_loss r_samp r_meth; do
+    if [[ "$st" == OK ]]; then
+      ok_idx+=("$r_idx"); ok_avg+=("$r_avg"); ok_min+=("$r_min")
+      ok_jit+=("$r_jit"); ok_loss+=("$r_loss"); ok_samp+=("$r_samp"); ok_meth+=("$r_meth")
+    fi
+  done < <(cat "$dir"/p-* 2>/dev/null | awk -F'\t' '$1=="OK"' | LC_ALL=C sort -t$'\t' -k3,3n)
+  while IFS=$'\t' read -r st r_idx; do
+    [[ "$st" == NA ]] && na_idx+=("$r_idx")
+  done < <(cat "$dir"/p-* 2>/dev/null | awk -F'\t' '$1=="NA"')
+
+  replies=${#ok_idx[@]}
+  if (( replies == 0 )); then
+    rm -rf -- "$dir"
+    echo '  Нет ответов ни от одного узла. Проверь DNS, ICMP и доступ в сеть.'
+    return 1
+  fi
+
+  # Выбираем до 10 узлов для замера скорости: ближайшие + ключевые регионы (CF, RU, US, SG/JP).
+  local -a dl_order=()
+  local k cc city tag host dl ul have_cf=0 have_ru=0 have_us=0 have_as=0
+  for ((k=0; k<replies; k++)); do
+    idx="${ok_idx[$k]}"
+    IFS='|' read -r cc city tag host dl ul <<< "${mirrors[$idx]}"
+    if (( k < 5 )); then
+      dl_order+=("$k")
+      [[ "$tag" == cf-anycast ]] && have_cf=1
+      [[ "$cc" == RU ]] && have_ru=1
+      [[ "$cc" == US ]] && have_us=1
+      [[ "$cc" == SG || "$cc" == JP ]] && have_as=1
+    elif [[ "$tag" == cf-anycast && "$have_cf" -eq 0 ]]; then
+      dl_order+=("$k"); have_cf=1
+    elif [[ "$cc" == RU && "$have_ru" -eq 0 ]]; then
+      dl_order+=("$k"); have_ru=1
+    elif [[ "$cc" == US && "$have_us" -eq 0 ]]; then
+      dl_order+=("$k"); have_us=1
+    elif [[ ( "$cc" == SG || "$cc" == JP ) && "$have_as" -eq 0 ]]; then
+      dl_order+=("$k"); have_as=1
     fi
   done
-  echo '  ICMP · 10 пакетов на узел · средний RTT, джиттер, потери'
-  (( replies > 0 )) || { echo 'Проверь DNS и доступность ICMP.'; return 1; }
-  (( replies == 3 )) || return 3
+  for ((k=0; k<replies && ${#dl_order[@]}<10; k++)); do
+    [[ " ${dl_order[*]} " == *" $k "* ]] || dl_order+=("$k")
+  done
+
+  # Фаза 2: многопоточный тест загрузки (4 потока HTTPS) + замер буферблоата под нагрузкой.
+  local -a ok_dl=() ok_ul=() ok_err=()
+  for ((k=0; k<replies; k++)); do ok_dl+=(""); ok_ul+=(""); ok_err+=(""); done
+  local bloat="" bloat_done=0 bloat_host="" bloat_idle="" bloat_pid="" t0 t1 s
+  if command -v curl >/dev/null 2>&1; then
+    for k in "${dl_order[@]}"; do
+      (( SECONDS - start >= 34 )) && break
+      idx="${ok_idx[$k]}"
+      IFS='|' read -r cc city tag host dl ul <<< "${mirrors[$idx]}"
+      [ -n "$dl" ] || continue
+      bloat_pid=""
+      if (( ! bloat_done )) && [[ "${ok_meth[$k]}" == icmp ]]; then
+        bloat_host="$host"; bloat_idle="${ok_avg[$k]}"
+        ping -n -c 14 -i 0.2 -W 1 "$bloat_host" > "$dir/bloat.ping" 2>&1 &
+        bloat_pid=$!
+      fi
+      read -r t0 _ < /proc/uptime
+      local -a pids=()
+      for s in 1 2 3 4; do
+        curl -sSL -o /dev/null --connect-timeout 2 --max-time 2.5 \
+          -w '%{http_code} %{size_download} %{time_starttransfer} %{time_total}\n' \
+          "$dl" > "$dir/dl-$s" 2>/dev/null &
+        pids+=($!)
+      done
+      wait "${pids[@]}" 2>/dev/null || true
+      read -r t1 _ < /proc/uptime
+      if [ -n "$bloat_pid" ]; then
+        kill "$bloat_pid" 2>/dev/null || true
+        wait "$bloat_pid" 2>/dev/null || true
+      fi
+      res="$(cat "$dir"/dl-1 "$dir"/dl-2 "$dir"/dl-3 "$dir"/dl-4 2>/dev/null | awk -v t0="$t0" -v t1="$t1" '
+        {
+          code=$1+0; bytes=$2+0; ttfb=$3+0
+          if ((code==200 || code==206) && bytes>0) {
+            tot += bytes
+            if (ttfb>0 && (!mint || ttfb<mint)) mint=ttfb
+          } else if (code>=400 && !err) {
+            err = code
+          }
+        }
+        END {
+          if (tot >= 65536) {
+            wall = t1 - t0
+            eff = wall - mint
+            if (eff < 0.20) eff = (wall > 0.20 ? wall : 0.20)
+            printf "OK\t%.1f\n", (tot * 8.0) / (eff * 1000000.0)
+          } else if (err) {
+            printf "ERR\tHTTP %d\n", err
+          }
+        }')"
+      rm -f -- "$dir"/dl-*
+      if [[ "$res" == OK$'\t'* ]]; then
+        ok_dl[$k]="${res#OK$'\t'}"
+        if [ -n "$bloat_pid" ] && (( ! bloat_done )); then
+          bloat_done=1
+          bloat="$(awk -v idle="$bloat_idle" '
+            /bytes from/ && match($0, /time[=<][0-9.]+/) {
+              sum += substr($0, RSTART+5, RLENGTH-5)+0; n++
+            }
+            END {
+              if (n>=2) { d = sum/n - idle; if (d<0) d=0; printf "%.1f", d }
+            }' "$dir/bloat.ping" 2>/dev/null || true)"
+        fi
+      elif [[ "$res" == ERR$'\t'* ]]; then
+        ok_err[$k]="${res#ERR$'\t'}"
+      fi
+    done
+
+    # Фаза 3: многопоточный тест отдачи на Cloudflare (4 потока × 4 МиБ).
+    local cf_k=-1
+    for ((k=0; k<replies; k++)); do
+      idx="${ok_idx[$k]}"
+      IFS='|' read -r cc city tag host dl ul <<< "${mirrors[$idx]}"
+      if [[ -n "$ul" ]]; then cf_k=$k; break; fi
+    done
+    if (( cf_k >= 0 && SECONDS - start < 46 )); then
+      idx="${ok_idx[$cf_k]}"
+      IFS='|' read -r cc city tag host dl ul <<< "${mirrors[$idx]}"
+      if dd if=/dev/zero of="$dir/up.bin" bs=1M count=4 2>/dev/null; then
+        read -r t0 _ < /proc/uptime
+        for s in 1 2 3 4; do
+          curl -sS -o /dev/null --connect-timeout 2 --max-time 3.5 -X POST --data-binary "@$dir/up.bin" \
+            -w '%{http_code} %{size_upload} %{time_starttransfer} %{time_total}\n' \
+            "$ul" > "$dir/ul-$s" 2>/dev/null &
+        done
+        wait
+        read -r t1 _ < /proc/uptime
+        res="$(cat "$dir"/ul-1 "$dir"/ul-2 "$dir"/ul-3 "$dir"/ul-4 2>/dev/null | awk -v t0="$t0" -v t1="$t1" '
+          {
+            code=$1+0; bytes=$2+0
+            if (code>=200 && code<300 && bytes>0) tot += bytes
+          }
+          END {
+            if (tot >= 65536) {
+              wall = t1 - t0
+              if (wall < 0.20) wall = 0.20
+              printf "%.1f", (tot * 8.0) / (wall * 1000000.0)
+            }
+          }')"
+        [ -n "$res" ] && ok_ul[$cf_k]="$res"
+      fi
+    fi
+  fi
+
+  # Передаём собранные данные в awk для отрисовки TUI-карточки.
+  {
+    for ((k=0; k<replies; k++)); do
+      idx="${ok_idx[$k]}"
+      IFS='|' read -r cc city tag host dl ul <<< "${mirrors[$idx]}"
+      printf 'OK\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$cc" "$city" "$tag" "${ok_avg[$k]}" "${ok_min[$k]}" "${ok_jit[$k]}" \
+        "${ok_loss[$k]}" "${ok_samp[$k]}" "${ok_meth[$k]}" "${ok_dl[$k]}" "${ok_ul[$k]}" "${ok_err[$k]}"
+    done
+    for idx in ${na_idx[@]+"${na_idx[@]}"}; do
+      IFS='|' read -r cc city tag host dl ul <<< "${mirrors[$idx]}"
+      printf 'NA\t%s\t%s\t%s\n' "$cc" "$city" "$tag"
+    done
+  } | awk -F'\t' -v theme="$theme" -v total="$total" -v bloat="$bloat" '
+    function color(s, c) { return c != "" ? "\033[" c "m" s "\033[0m" : s }
+    function vislen(s,   t) {
+      t = s; gsub(/\033\[[0-9;]*m/, "", t); gsub(/[\200-\277]/, "", t); return length(t)
+    }
+    function viscut(s, maxw,   i, L, n, c, cut) {
+      if (vislen(s) <= maxw) return s
+      if (maxw <= 1) return "…"
+      L = length(s); n = 0; cut = 0
+      for (i = 1; i <= L; i++) {
+        c = substr(s, i, 1)
+        if (c < "\200" || c > "\277") { if (n == maxw - 1) break; n++ }
+        cut = i
+      }
+      return substr(s, 1, cut) "…"
+    }
+    function rep(ch, n,   s, i) { s = ""; for (i = 0; i < n; i++) s = s ch; return s }
+    function padR(s, w,   d) { d = w - vislen(s); return d > 0 ? s rep(" ", d) : s }
+    function padL(s, w,   d) { d = w - vislen(s); return d > 0 ? rep(" ", d) s : s }
+    function high(x, a, b, c, d, e) { return x>=a?6:x>=b?5:x>=c?4:x>=d?3:x>=e?2:1 }
+    function low(x, a, b, c, d, e)  { return x<=a?6:x<=b?5:x<=c?4:x<=d?3:x<=e?2:1 }
+    function min(a, b) { return a < b ? a : b }
+    function box(s,   p) {
+      p = W - 2 - vislen(s); if (p < 0) p = 0
+      print color("│", bdr) "  " s rep(" ", p) color("│", bdr)
+    }
+    function bar(pct, mode,   len, filled, i, out, t, r, g, b) {
+      len = 22
+      if (pct < 0) pct = 0; if (pct > 1) pct = 1
+      filled = int(pct * len + 0.5)
+      out = ""
+      for (i = 1; i <= len; i++) {
+        if (i <= filled) {
+          t = (len > 1 ? (i - 1) / (len - 1) : 0)
+          if (mode == "dl") {
+            r = int(r1dl + (r2dl - r1dl) * t + 0.5)
+            g = int(g1dl + (g2dl - g1dl) * t + 0.5)
+            b = int(b1dl + (b2dl - b1dl) * t + 0.5)
+          } else if (mode == "ul") {
+            r = int(r1ul + (r2ul - r1ul) * t + 0.5)
+            g = int(g1ul + (g2ul - g1ul) * t + 0.5)
+            b = int(b1ul + (b2ul - b1ul) * t + 0.5)
+          } else {
+            r = int(r1bl + (r2bl - r1bl) * t + 0.5)
+            g = int(g1bl + (g2bl - g1bl) * t + 0.5)
+            b = int(b1bl + (b2bl - b1bl) * t + 0.5)
+          }
+          out = out color((i == filled && filled < len ? "╸" : "━"), "38;2;" r ";" g ";" b)
+        } else {
+          out = out color("─", track)
+        }
+      }
+      return out
+    }
+    function spark(csv, mn,   n, a, i, d, lvl, out, ch, col) {
+      n = split(csv, a, ",")
+      out = ""
+      for (i = 1; i <= 10; i++) {
+        if (i > n) { out = out " "; continue }
+        d = (a[i] + 0) - mn
+        if (d < 0) d = 0
+        if (d <= 0.5) lvl = 1
+        else if (d <= 1.5) lvl = 2
+        else if (d <= 3.5) lvl = 3
+        else if (d <= 7.0) lvl = 4
+        else if (d <= 14.0) lvl = 5
+        else if (d <= 25.0) lvl = 6
+        else if (d <= 45.0) lvl = 7
+        else lvl = 8
+        ch = spk[lvl]
+        col = (d <= 2.5 ? okC : d <= 14.0 ? warnC : badC)
+        out = out color(ch, col)
+      }
+      return out
+    }
+    function ccColor(cc) {
+      if (cc == "··") return goldC
+      if (cc == "RU") return violC
+      if (cc == "US") return skyC
+      if (cc == "SG" || cc == "JP") return tealC
+      return cyanC
+    }
+    function fmtMs(x) {
+      if (x < 10) return sprintf("%.1f мс", x)
+      return sprintf("%.0f мс", x)
+    }
+    BEGIN {
+      W = 84
+      split("▁ ▂ ▃ ▄ ▅ ▆ ▇ █", spk, " ")
+      split("F D C B A A+", letter, " ")
+      if (theme == "light") {
+        bdr = "38;2;182;186;196"; track = "38;2;212;216;224"; dim = "38;2;108;116;130"
+        htitle = "1;38;2;36;42;52"; iconC = "1;38;2;14;116;144"
+        okC = "38;2;22;138;66"; warnC = "38;2;176;92;14"; badC = "38;2;198;36;48"
+        cyanC = "1;38;2;14;116;144"; violC = "1;38;2;109;40;217"; skyC = "1;38;2;29;78;216"
+        tealC = "1;38;2;15;118;110"; goldC = "1;38;2;161;98;7"; bright = "1;38;2;31;35;40"
+        badge[6]="1;38;2;255;255;255;48;2;109;40;217"; badge[5]="1;38;2;255;255;255;48;2;22;138;66"
+        badge[4]="1;38;2;255;255;255;48;2;100;132;34"; badge[3]="1;38;2;255;255;255;48;2;194;106;18"
+        badge[2]="1;38;2;255;255;255;48;2;198;68;28";  badge[1]="1;38;2;255;255;255;48;2;185;28;28"
+        badge[0]="1;38;2;255;255;255;48;2;100;114;136"
+        r1dl=14; g1dl=116; b1dl=144; r2dl=22; g2dl=163; b2dl=74
+        r1ul=79; g1ul=70;  b1ul=229; r2ul=14; g2ul=165; b2ul=233
+        r1bl=22; g1bl=163; b1bl=74;  r2bl=217; g2bl=119; b2bl=6
+      } else {
+        bdr = "38;2;74;82;100"; track = "38;2;54;60;74"; dim = "38;2;140;150;172"
+        htitle = "1;38;2;230;234;242"; iconC = "1;38;2;70;206;218"
+        okC = "38;2;92;224;125"; warnC = "38;2;242;190;76"; badC = "38;2;255;107;122"
+        cyanC = "1;38;2;96;210;224"; violC = "1;38;2;196;156;255"; skyC = "1;38;2;120;176;255"
+        tealC = "1;38;2;86;220;186"; goldC = "1;38;2;242;198;88"; bright = "1;38;2;238;242;248"
+        badge[6]="1;38;2;255;255;255;48;2;124;58;237"; badge[5]="1;38;2;14;26;18;48;2;74;214;114"
+        badge[4]="1;38;2;20;28;10;48;2;152;204;62";    badge[3]="1;38;2;30;22;8;48;2;228;172;52"
+        badge[2]="1;38;2;255;255;255;48;2;212;84;52";  badge[1]="1;38;2;255;255;255;48;2;196;48;64"
+        badge[0]="1;38;2;226;232;244;48;2;64;74;94"
+        r1dl=56; g1dl=189; b1dl=248; r2dl=74; g2dl=222; b2dl=128
+        r1ul=168; g1ul=85; b1ul=247; r2ul=56; g2ul=189; b2ul=248
+        r1bl=74; g1bl=222; b1bl=128; r2bl=245; g2bl=158; b2bl=11
+      }
+    }
+    $1 == "OK" {
+      n++
+      cc[n]=$2; city[n]=$3; tag[n]=$4; avg[n]=$5+0; mn[n]=$6+0
+      jit[n]=$7+0; loss[n]=$8+0; samp[n]=$9; meth[n]=$10
+      dlv[n]=$11; ulv[n]=$12; errv[n]=$13
+      if (meth[n] == "tcp") usedTcp = 1
+      if (n == 1) { bestRtt = avg[n]; bestCity = city[n] }
+      if (n <= 3 && jit[n] > repJit) repJit = jit[n]
+      if (jit[n] > maxJit) maxJit = jit[n]
+      if (loss[n] > maxLoss) { maxLoss = loss[n]; lossCity = city[n] }
+      if (loss[n] >= 2) lossCount++
+      if (dlv[n] != "" && dlv[n]+0 > bestDl) { bestDl = dlv[n]+0; bestDlCity = city[n] }
+      if (ulv[n] != "" && ulv[n]+0 > bestUl) { bestUl = ulv[n]+0; bestUlTag = city[n] }
+      if (errv[n] != "") errs[++ne] = tag[n] ": " errv[n]
+    }
+    $1 == "NA" {
+      na++
+      naCity[na] = $3
+    }
+    END {
+      if (n < 3) repJit = maxJit
+      # Итоговая оценка блока сети по шкале scriptest.
+      qGrade = min(low(maxLoss, 0, 0, 0, 10, 20), low(repJit, 1, 3, 8, 15, 30))
+      if (bestDl > 0) {
+        spd = (bestUl > 0 ? min(bestDl, bestUl) : bestDl)
+        sGrade = high(spd, 2000, 900, 500, 200, 50)
+        netG = min(sGrade, qGrade)
+      } else {
+        netG = qGrade
+      }
+      gLbl = " Сеть " (netG ? letter[netG] : "—") " "
+      hdrL = color("◈", iconC) " " color("Качество сети", htitle) color(" · узлы и скорость", dim)
+      fill = W - 6 - vislen(hdrL) - vislen(gLbl)
+      if (fill < 2) fill = 2
+      print color("╭─ ", bdr) hdrL " " color(rep("─", fill), bdr) " " color(gLbl, badge[netG]) color(" ─╮", bdr)
+      box("")
+
+      # Полосы загрузки, отдачи и буферблоата (если удалось измерить).
+      scaleMbps = (bestDl > 2500 || bestUl > 2500 ? 10000 : bestDl > 1100 || bestUl > 1100 ? 2500 : 1000)
+      if (bestDl > 0) {
+        dlMark = (bestDl >= 500 ? color("✓", okC) : bestDl >= 150 ? color("·", warnC) : color("✗", badC))
+        box(padR(color("↓ Загрузка", bright), 14) bar(bestDl / scaleMbps, "dl") "  " \
+            padL(color(sprintf("%.0f Мбит/с", bestDl), bright), 11) "  " dlMark "  " color(bestDlCity " · лучший узел", dim))
+      } else {
+        box(padR(color("↓ Загрузка", dim), 14) bar(0, "dl") "  " \
+            padL(color("—", dim), 11) "     " color("не измерялась", dim))
+      }
+      if (bestUl > 0) {
+        ulMark = (bestUl >= 500 ? color("✓", okC) : bestUl >= 150 ? color("·", warnC) : color("✗", badC))
+        box(padR(color("↑ Отдача", bright), 14) bar(bestUl / scaleMbps, "ul") "  " \
+            padL(color(sprintf("%.0f Мбит/с", bestUl), bright), 11) "  " ulMark "  " color(bestUlTag " · 4 потока", dim))
+      }
+      if (bloat != "") {
+        bl = bloat + 0
+        blG = low(bl, 15, 30, 60, 120, 250)
+        blMark = (bl <= 30 ? color("✓", okC) : bl <= 80 ? color("·", warnC) : color("✗", badC))
+        blPct = (bl <= 150 ? bl / 150.0 : 1.0)
+        if (blPct < 0.08) blPct = 0.08
+        box(padR(color("≈ Буферблоат", bright), 14) bar(blPct, "bl") "  " \
+            padL(color(sprintf("+%.0f мс", bl), bl<=30?okC:bl<=80?warnC:badC), 11) "  " blMark "  " \
+            color("класс " letter[blG] " · под нагрузкой", dim))
+      }
+
+      box("")
+      secTitle = "Узлы (" n "/" total ")"
+      box(color("── " secTitle " " rep("─", W - 8 - vislen(secTitle)), bdr))
+      box(color(padR("РЕГ", 5) padR("УЗЕЛ", 21) " " padL("ПИНГ", 8) "  " padR("ДИНАМИКА", 10) "  " padL("ДЖИТТЕР", 7) "  " padL("ПОТЕРИ", 6) "  " padL("↓ Мбит", 6) "  " padL("↑ Мбит", 6), dim))
+
+      for (i = 1; i <= n; i++) {
+        cTag = color(padR(cc[i], 2), ccColor(cc[i]))
+        nameMax = 20 - vislen(tag[i])
+        cityTxt = (nameMax >= 4 ? viscut(city[i], nameMax) : viscut(city[i], 10))
+        nodeCol = padR(color(cityTxt, bright) " " color(tag[i], dim), 21)
+        rttCol = padL(color(fmtMs(avg[i]), avg[i]<=40?bright:avg[i]<=120?"":dim), 8)
+        spkCol = spark(samp[i], mn[i])
+        jitCol = padL(color(sprintf("%.1f мс", jit[i]), jit[i]<=3?okC:jit[i]<=15?warnC:badC), 7)
+        lossCol = padL(color(sprintf("%.0f%%", loss[i]), loss[i]>0?badC:dim), 6)
+        if (dlv[i] != "") {
+          v = dlv[i] + 0
+          dlCol = padL(color(sprintf("%.0f", v), v>=500?okC:v>=150?bright:warnC), 6)
+        } else if (errv[i] != "") {
+          dlCol = padL(color("err", badC), 6)
+        } else {
+          dlCol = padL(color("—", dim), 6)
+        }
+        if (ulv[i] != "") {
+          v = ulv[i] + 0
+          ulCol = padL(color(sprintf("%.0f", v), v>=500?okC:v>=150?bright:warnC), 6)
+        } else {
+          ulCol = padL(color("·", track), 6)
+        }
+        box(cTag "   " nodeCol " " rttCol "  " spkCol "  " jitCol "  " lossCol "  " dlCol "  " ulCol)
+      }
+
+      if (na > 0) {
+        naStr = ""
+        for (i = 1; i <= na && i <= 4; i++) naStr = naStr (naStr ? ", " : "") naCity[i]
+        if (na > 4) naStr = naStr " (+" (na - 4) ")"
+        box(color("··   Недоступны: " naStr, dim))
+      }
+
+      box("")
+      for (i = 1; i <= ne && i <= 2; i++) {
+        box(color("* " errs[i], warnC))
+      }
+      if (lossCount > 0) {
+        box(color(sprintf("⚠ потери ≥2%% на %d узл. (макс. %.0f%% · %s)", lossCount, maxLoss, lossCity), warnC))
+      }
+      box(color("└→ ", dim) sprintf("Мин. RTT %.2f мс (%s) · джиттер %.2f мс · потери %.1f%% · узлов %d/%d", \
+          bestRtt, bestCity, repJit, maxLoss, n, total))
+
+      foot = (usedTcp ? "ICMP/TCP" : "ICMP 10 пак.") " · 4 потока HTTPS · спарклайн = разброс RTT"
+      ffill = W - 4 - vislen(foot)
+      if (ffill < 1) ffill = 1
+      print color("╰─ ", bdr) color(foot, dim) " " color(rep("─", ffill) "╯", bdr)
+    }'
+  rm -rf -- "$dir"
+  (( replies == total )) || return 3
 }
 
 run_yabs() {
@@ -1102,7 +1636,7 @@ run_test_by_id() {
     sysbench)    run_test "$id" "$title" "$tmo" "LC_ALL=C sysbench cpu --threads=1 run" ;;
     steal)       run_test "$id" "$title" "$tmo" "$(declare -f bench_steal); bench_steal" ;;
     ram)         run_test "$id" "$title" "$tmo" "$(declare -f bench_ram); bench_ram" ;;
-    net-quality) run_test "$id" "$title" "$tmo" "$(declare -f bench_quality); bench_quality" ;;
+    net-quality) run_test "$id" "$title" "$tmo" "THEME='$THEME'; $(declare -f bench_quality); bench_quality" ;;
     rkn)         run_test "$id" "$title" "$tmo" "wget -qO- https://censorcheck.tlab.pw > censorcheck.sh && TERM=xterm bash censorcheck.sh" ;;
     *) warn "Неизвестный тест: $id" ;;
   esac
@@ -1164,12 +1698,8 @@ render_image() {
       return 75
     fi
   fi
-  local -a args=(--theme "$THEME" --version "$VERSION" --output "$output")
-  if [[ -n "${SUMMARY_CARD:-}" && -s "$SUMMARY_CARD" ]]; then
-    args=(--summary "${args[@]}")
-    input="$SUMMARY_CARD"
-  fi
-  timeout_run 5 "${RENDER_TIMEOUT:-60}" "$RENDER_BIN" "${args[@]}" < "$input"
+  timeout_run 5 "${RENDER_TIMEOUT:-60}" "$RENDER_BIN" \
+    --theme "$THEME" --version "$VERSION" --output "$output" < "$input"
 }
 
 render_pngs() {
@@ -1227,7 +1757,7 @@ collect_results() {
 # Пороговые оценки — ориентир по этому прогону. Отсутствующие измерения
 # остаются N/A. Логи разбираются как данные, без выполнения их содержимого.
 write_verdict() {
-  local card_out="${1:-}" id st file
+  local id st file
   local -a logs=("$SYSINFO_FILE") issues=()
   for id in "${SELECTED[@]}"; do
     st="${TEST_STATUSES[$id]:-SKIPPED}"
@@ -1246,233 +1776,456 @@ write_verdict() {
   done
   local IFS=';'
   LC_ALL=C awk -v done="$TESTS_OK/${#SELECTED[@]}" -v elapsed="$(format_duration "$TESTS_ELAPSED")" \
-    -v issues="${issues[*]}" -v theme="$THEME" -v card="$card_out" '
-    function color(s,c) {return "\033[" c "m" s "\033[0m"}
-    function grade(n) {return n ? color(letter[n],"1;" ink[n]) : color("N/A",dim)}
-    function min(a,b) {return a<b ? a : b}
-    function high(x,a,b,c,d,e) {return x>=a?6:x>=b?5:x>=c?4:x>=d?3:x>=e?2:1}
-    function low(x,a,b,c,d,e) {return x<=a?6:x<=b?5:x<=c?4:x<=d?3:x<=e?2:1}
-    function rate(x) {return (x+0)*(x~/[Gg]/?1000:x~/[Kk]/?0.001:1)}
-    function note(g,s) {
-      if(s!=""){
-        tips[++nt]=color(g>=4?"✓ ":"× ",g>=4?32:31) s
-        tipKind[nt]=(g>=4?"ok":"bad"); tipRaw[nt]=s
+    -v issues="${issues[*]}" -v theme="$THEME" '
+    function color(s, c) { return c != "" ? "\033[" c "m" s "\033[0m" : s }
+    function grade(n) { return n ? color(letter[n], "1;" ink[n]) : color("—", dim) }
+    function min(a, b) { return a < b ? a : b }
+    function high(x, a, b, c, d, e) { return x>=a?6:x>=b?5:x>=c?4:x>=d?3:x>=e?2:1 }
+    function low(x, a, b, c, d, e)  { return x<=a?6:x<=b?5:x<=c?4:x<=d?3:x<=e?2:1 }
+    function rate(x) { return (x+0)*(x~/[Gg]/?1000:x~/[Kk]/?0.001:1) }
+    function vislen(s,   t) {
+      t = s; gsub(/\033\[[0-9;]*m/, "", t); gsub(/[\200-\277]/, "", t); return length(t)
+    }
+    function viscut(s, maxw,   i, L, n, c, cut) {
+      if (vislen(s) <= maxw) return s
+      if (maxw <= 1) return "…"
+      L = length(s); n = 0; cut = 0
+      for (i = 1; i <= L; i++) {
+        c = substr(s, i, 1)
+        if (c < "\200" || c > "\277") { if (n == maxw - 1) break; n++ }
+        cut = i
       }
+      return substr(s, 1, cut) "…"
     }
-    function addInfoTip(s) {
-      if(s!=""){ tips[++nt]=s; tipKind[nt]="info"; tipRaw[nt]=s }
+    function rep(ch, n,   s, i) { s = ""; for (i = 0; i < n; i++) s = s ch; return s }
+    function padR(s, w,   d) { d = w - vislen(s); return d > 0 ? s rep(" ", d) : s }
+    function fmtIops(x) { return x >= 10000 ? sprintf("%.1fk", x / 1000) : sprintf("%.0f", x) }
+    function box(s,   p) {
+      p = W - 2 - vislen(s); if (p < 0) p = 0
+      print color("│", bdr) "  " s rep(" ", p) color("│", bdr)
     }
-    function section(label,g,main,extra) {
-      print "  " label "  " grade(g) (!g?"  ":g==6?"   ":"    ") (main!=""?main:color("Нет измерений",dim))
-      if(extra!="") print "              " color(extra,dim)
-      print ""
+    function addPos(s) { if (s != "") pos[++npos] = color("✓", okC) " " s }
+    function addNeg(s) { if (s != "") neg[++nneg] = color("✗", badC) " " s }
+    function addInfo(s) { if (s != "") inf[++ninf] = color("·", dim) " " s }
+    function row(label, g, main, sub1, sub2,   gstr, prefix) {
+      gstr = (g == -1 ? "    " : padR(grade(g), 4))
+      prefix = padR(color(label, dim), 6) gstr
+      box(prefix (main != "" ? main : color("Нет измерений", dim)))
+      if (sub1 != "") box(rep(" ", 10) color("└→ ", dim) color(viscut(sub1, W - 17), dim))
+      if (sub2 != "") box(rep(" ", 10) color("└→ ", dim) color(viscut(sub2, W - 17), dim))
     }
-    function banner(g,   i,j,bits,x,s,col) {
-      # Пять столбцов, семь строк; пары пробелов с фоном образуют цельную букву.
-      glyph[1]="11111 10000 10000 11110 10000 10000 10000"
-      glyph[2]="11110 10001 10001 10001 10001 10001 11110"
-      glyph[3]="01111 10000 10000 10000 10000 10000 01111"
-      glyph[4]="11110 10001 10001 11110 10001 10001 11110"
-      glyph[5]="01110 10001 10001 11111 10001 10001 10001"
-      glyph[6]=glyph[5]; glyph[0]="01110 10001 00001 00010 00100 00000 00100"
-      split(glyph[g],bits," ")
-      for(i=1;i<=7;i++){
-        col="48;2;" sprintf("%d;%d;%d",red[g]-i*5,green[g]-i*4,blue[g]-i*3)
-        x=""
-        for(j=1;j<=5;j++) x=x (substr(bits[i],j,1)=="1"?color("  ",col):"  ")
-        s=(i==1?color(title,"1;" ink[g]):i==2?grades:i>=4?tips[i-3]:"")
-        print "  " x (g==6 && i==2?color("+","1;" ink[6]):" ") "    " s
+    function hero(g,   i, j, bits, rowPx, t, rr, gg, bb, bg, plus, rText, maxR) {
+      # 5×5 пиксельная буква с плавным вертикальным градиентом (2 пробела = 1 блок).
+      glyph[1]="11111 10000 11110 10000 10000"
+      glyph[2]="11110 10001 10001 10001 11110"
+      glyph[3]="01111 10000 10000 10000 01111"
+      glyph[4]="11110 10001 11110 10001 11110"
+      glyph[5]="01110 10001 11111 10001 10001"
+      glyph[6]=glyph[5]
+      glyph[0]="01110 10001 00110 00000 00100"
+      split(glyph[g], bits, " ")
+      # Правый столбец рядом с буквой: заголовок, оценки категорий, пустая строка, буллеты.
+      rh[1] = color(viscut(headline, W - 18), "1;" ink[g])
+      rh[2] = gradesLine
+      rh[3] = ""
+      nrh = 3
+      for (i = 1; i <= ntips; i++) rh[++nrh] = tips[i]
+      maxR = (nrh > 5 ? nrh : 5)
+      for (i = 1; i <= maxR; i++) {
+        if (i <= 5) {
+          t = (i - 1) / 4.0
+          rr = int(gr1[g] + (gr2[g] - gr1[g]) * t + 0.5)
+          gg = int(gg1[g] + (gg2[g] - gg1[g]) * t + 0.5)
+          bb = int(gb1[g] + (gb2[g] - gb1[g]) * t + 0.5)
+          bg = "48;2;" rr ";" gg ";" bb
+          rowPx = ""
+          for (j = 1; j <= 5; j++) {
+            rowPx = rowPx (substr(bits[i], j, 1) == "1" ? color("  ", bg) : "  ")
+          }
+          plus = (g == 6 && i == 1 ? color("+", "1;" ink[6]) : " ")
+          rText = (i <= nrh ? rh[i] : "")
+          box(rowPx plus "   " rText)
+        } else {
+          box(rep(" ", 14) rh[i])
+        }
       }
     }
     BEGIN {
-      split("F D C B A A+",letter," ")
-      split("31 31 33 33 32 35",ink," "); ink[0]=34
-      split("255 255 255 255 155 201",red," "); red[0]=160
-      split("123 151 185 229 232 184",green," "); green[0]=172
-      split("126 114 105 145 177 255",blue," "); blue[0]=195
-      dim=theme=="light"?"38;2;79;92;114":"38;2;157;168;190"
-      line="  "; for(i=0;i<76;i++) line=line "─"
-      line=color(line,theme=="light"?"38;2;185;191;206":"38;2;65;72;89")
+      W = 84
+      split("F D C B A A+", letter, " ")
+      if (theme == "light") {
+        bdr = "38;2;182;186;196"; dim = "38;2;108;116;130"
+        starC = "1;38;2;176;112;16"; htitle = "1;38;2;36;42;52"
+        okC = "38;2;22;138;66"; badC = "38;2;198;36;48"; warnC = "38;2;176;92;14"
+        ink[6]="38;2;109;40;217"; ink[5]="38;2;22;128;60";  ink[4]="38;2;94;126;28"
+        ink[3]="38;2;176;92;14";  ink[2]="38;2;194;65;12";  ink[1]="38;2;185;28;28"; ink[0]="38;2;78;94;118"
+        badge[6]="1;38;2;255;255;255;48;2;109;40;217"; badge[5]="1;38;2;255;255;255;48;2;22;138;66"
+        badge[4]="1;38;2;255;255;255;48;2;100;132;34"; badge[3]="1;38;2;255;255;255;48;2;194;106;18"
+        badge[2]="1;38;2;255;255;255;48;2;198;68;28";  badge[1]="1;38;2;255;255;255;48;2;185;28;28"
+        badge[0]="1;38;2;255;255;255;48;2;100;114;136"
+        gr1[6]=124;gg1[6]=58; gb1[6]=237; gr2[6]=79; gg2[6]=70; gb2[6]=229
+        gr1[5]=28; gg1[5]=142;gb1[5]=68;  gr2[5]=42; gg2[5]=124;gb2[5]=96
+        gr1[4]=104;gg1[4]=116;gb1[4]=18;  gr2[4]=88; gg2[4]=132;gb2[4]=102
+        gr1[3]=196;gg1[3]=118;gb1[3]=22;  gr2[3]=152;gg2[3]=88; gb2[3]=36
+        gr1[2]=214;gg1[2]=82; gb1[2]=36;  gr2[2]=164;gg2[2]=52; gb2[2]=44
+        gr1[1]=206;gg1[1]=42; gb1[1]=46;  gr2[1]=146;gg2[1]=34; gb2[1]=48
+        gr1[0]=114;gg1[0]=128;gb1[0]=150; gr2[0]=84; gg2[0]=96; gb2[0]=116
+      } else {
+        bdr = "38;2;74;82;100"; dim = "38;2;140;150;172"
+        starC = "1;38;2;242;190;76"; htitle = "1;38;2;230;234;242"
+        okC = "38;2;92;224;125"; badC = "38;2;255;107;122"; warnC = "38;2;242;190;76"
+        ink[6]="38;2;204;164;255"; ink[5]="38;2;92;224;125";  ink[4]="38;2;176;224;84"
+        ink[3]="38;2;242;190;76";  ink[2]="38;2;255;138;91";  ink[1]="38;2;255;107;122"; ink[0]="38;2;130;154;196"
+        badge[6]="1;38;2;255;255;255;48;2;124;58;237"; badge[5]="1;38;2;14;26;18;48;2;74;214;114"
+        badge[4]="1;38;2;20;28;10;48;2;152;204;62";    badge[3]="1;38;2;30;22;8;48;2;228;172;52"
+        badge[2]="1;38;2;255;255;255;48;2;212;84;52";  badge[1]="1;38;2;255;255;255;48;2;196;48;64"
+        badge[0]="1;38;2;226;232;244;48;2;64;74;94"
+        gr1[6]=206;gg1[6]=160;gb1[6]=255; gr2[6]=116;gg2[6]=96; gb2[6]=238
+        gr1[5]=104;gg1[5]=234;gb1[5]=136; gr2[5]=34; gg2[5]=154;gb2[5]=104
+        gr1[4]=196;gg1[4]=230;gb1[4]=86;  gr2[4]=96; gg2[4]=154;gb2[4]=68
+        gr1[3]=248;gg1[3]=200;gb1[3]=82;  gr2[3]=196;gg2[3]=122;gb2[3]=42
+        gr1[2]=255;gg1[2]=148;gb1[2]=96;  gr2[2]=198;gg2[2]=68; gb2[2]=68
+        gr1[1]=255;gg1[1]=112;gb1[1]=126; gr2[1]=168;gg2[1]=42; gb2[1]=60
+        gr1[0]=126;gg1[0]=150;gb1[0]=192; gr2[0]=74; gg2[0]=88; gb2[0]=118
+      }
+      sep = color(" · ", dim)
     }
-    FNR==1 {src=FILENAME; sub(/^.*\//,"",src); sub(/\.txt$/,"",src)}
-    {gsub(/\033\[[0-9;]*m/,"")}
+    FNR==1 { src=FILENAME; sub(/^.*\//, "", src); sub(/\.txt$/, "", src) }
+    { gsub(/\033\[[0-9;]*m/, "") }
     src=="sysinfo" && index($0, ":") {
       sk=$0; sub(/[ \t]*:.*/, "", sk)
       sv=$0; sub(/^[^:]*:[ \t]*/, "", sv)
-      if(sv!="" && sv!="?" && sv!="unknown") sys[sk]=sv
+      if (sv!="" && sv!="?" && sv!="unknown") sys[sk]=sv
     }
-    src=="sysbench" && /events per second:/ && $NF~/^[0-9.]+$/ {eps=$NF+0}
-    src=="steal" && $1=="CPU" && $2=="Steal:" {steal=$3+0; peak=$NF+0; haveSteal=1}
-    src=="ram" && $3=="MiB/s" {ram[$1]=$2+0}
-    src=="net-quality" && $2=="RTT" && $5=="jitter" && $8=="loss" {
-      if(!probes || $3+0<rtt){city=$1; rtt=$3+0}
-      if($6+0>jitter) jitter=$6+0
-      if($9+0>loss) loss=$9+0
-      probes++
+    src=="sysbench" && /events per second:/ && $NF~/^[0-9.]+$/ { eps=$NF+0 }
+    src=="steal" && $1=="CPU" && $2=="Steal:" { steal=$3+0; peak=$NF+0; haveSteal=1 }
+    src=="ram" && $3=="MiB/s" { ram[$1]=$2+0 }
+    src=="net-quality" {
+      if ($0 ~ /Загрузка/ && match($0, /[0-9.]+ Мбит\/с/)) {
+        x = substr($0, RSTART, RLENGTH)+0; if (x > nqDown) nqDown = x
+      }
+      if ($0 ~ /Отдача/ && match($0, /[0-9.]+ Мбит\/с/)) {
+        x = substr($0, RSTART, RLENGTH)+0; if (x > nqUp) nqUp = x
+      }
+      if ($0 ~ /Буферблоат/ && match($0, /\+[0-9.]+ мс/)) {
+        bloat = substr($0, RSTART+1, RLENGTH-1)+0; haveBloat = 1
+      }
+      if (match($0, /Мин\. RTT [0-9.]+ мс \([^)]+\) · джиттер [0-9.]+ мс · потери [0-9.]+%/)) {
+        line0 = substr($0, RSTART)
+        if (match(line0, /Мин\. RTT [0-9.]+/)) { tmp = substr(line0, RSTART, RLENGTH); sub(/^.* /, "", tmp); rtt = tmp + 0 }
+        if (match(line0, /\([^)]+\)/)) city = substr(line0, RSTART+1, RLENGTH-2)
+        if (match(line0, /джиттер [0-9.]+/)) { tmp = substr(line0, RSTART, RLENGTH); sub(/^.* /, "", tmp); jitter = tmp + 0 }
+        if (match(line0, /потери [0-9.]+/)) { tmp = substr(line0, RSTART, RLENGTH); sub(/^.* /, "", tmp); loss = tmp + 0 }
+        if (match(line0, /узлов [0-9]+\/[0-9]+/)) {
+          tmp = substr(line0, RSTART, RLENGTH); sub(/^.* /, "", tmp); split(tmp, pv, "/")
+          probes = pv[1]+0; probesTot = pv[2]+0
+        } else { probes = 1; probesTot = 1 }
+      } else if ($2=="RTT" && $5=="jitter" && $8=="loss") {
+        if (!probes || $3+0<rtt) { city=$1; rtt=$3+0 }
+        if ($6+0>jitter) jitter=$6+0
+        if ($9+0>loss) loss=$9+0
+        probes++; probesTot = 3
+      }
     }
     src=="yabs" {
-      split($0,v,/\|/)
-      if($1=="Block" && $2=="Size") four=(v[2]~/^[ ]*4[kK] /)
-      if(four && ($1=="Read" || $1=="Write") && match(v[2],/\([0-9.]+[kKmM]?\)/)){
-        x=substr(v[2],RSTART+1,RLENGTH-2)
-        io[$1]=(x+0)*(x~/[kK]/?1000:x~/[mM]/?1000000:1)
+      split($0, v, /\|/)
+      if ($1=="Block" && $2=="Size") {
+        four = (v[2] ~ /^[ ]*4[kK] /)
+        oneM = (v[3] ~ /^[ ]*1[mM] /)
       }
-      if($1=="Geekbench" && $2~/^[4567]$/) gb=$2
-      if(gb && $2=="Core" && $4~/^[0-9]+$/) core[$1]=$4
-      if(v[3]~/[KMG]bits\/sec/ && v[4]~/[KMG]bits\/sec/ && min(rate(v[3]),rate(v[4]))>speed){
-        up=rate(v[3]); down=rate(v[4]); speed=min(up,down)
+      if (four && ($1=="Read" || $1=="Write") && match(v[2], /\([0-9.]+[kKmM]?\)/)) {
+        x = substr(v[2], RSTART+1, RLENGTH-2)
+        io[$1] = (x+0)*(x~/[kK]/?1000:x~/[mM]/?1000000:1)
+      }
+      if (oneM && ($1=="Read" || $1=="Write") && match(v[3], /[0-9.]+ [KMG]B\/s/)) {
+        seq[$1] = substr(v[3], RSTART, RLENGTH)
+      }
+      if ($1=="Geekbench" && $2~/^[4567]$/) gb=$2
+      if (gb && $2=="Core" && $4~/^[0-9]+$/) core[$1]=$4
+      if (v[3]~/[KMG]bits\/sec/ && v[4]~/[KMG]bits\/sec/ && min(rate(v[3]), rate(v[4]))>speed) {
+        up=rate(v[3]); down=rate(v[4]); speed=min(up, down)
       }
     }
-    src~/^speed-/ && match($0,/[0-9.]+ [KMG]bps[ \t]+[0-9.]+ [KMG]bps/){
-      split(substr($0,RSTART,RLENGTH),v,/[ \t]+/)
-      if(min(rate(v[1] v[2]),rate(v[3] v[4]))>speed){
-        up=rate(v[1] v[2]); down=rate(v[3] v[4]); speed=min(up,down)
+    src~/^speed-/ && match($0, /[0-9.]+ [KMG]bps[ \t]+[0-9.]+ [KMG]bps/) {
+      split(substr($0, RSTART, RLENGTH), v, /[ \t]+/)
+      if (min(rate(v[1] v[2]), rate(v[3] v[4]))>speed) {
+        up=rate(v[1] v[2]); down=rate(v[3] v[4]); speed=min(up, down)
       }
     }
-    src~/^ipcheck-v/ && $1=="Service:" {ns=split($0,services," "); serviceFile=FILENAME}
-    src~/^ipcheck-v/ && $1=="Status:" {
-      for(i=2;i<=NF;i++){
-        if($i=="Yes") good++
-        else if($i~/^(Block|Limited|WebOnly|APPOnly|NoPrem\.|NF\.Only|China|IDC)$/){
-          bad++
-          if(!blocked && $i=="Block" && serviceFile==FILENAME && ns==NF && services[i]~/^[a-zA-Z0-9+]+$/)
-            blocked=services[i] ": блокировка для этого IPv" substr(src,length(src))
+    src~/^ipcheck-v/ {
+      if (!ipCountry && /Actual Region:/ && match($0, /\[[A-Z][A-Z]\]/)) {
+        ipCountry = substr($0, RSTART+1, 2)
+      }
+      if (!ipType && /^IP Type:/ && $3!="") {
+        ipType = tolower($3)
+      }
+      if ($1=="Service:") { ns=split($0, services, " "); serviceFile=FILENAME }
+      if ($1=="Status:") {
+        for (i=2; i<=NF; i++) {
+          if ($i=="Yes") good++
+          else if ($i~/^(Block|Limited|WebOnly|APPOnly|NoPrem\.|NF\.Only|China|IDC)$/) {
+            bad++
+            if (serviceFile==FILENAME && ns==NF && services[i]~/^[a-zA-Z0-9+]+$/) {
+              sn = services[i]
+              if (!seenBlk[sn]) {
+                seenBlk[sn] = 1
+                if ($i=="Block") {
+                  blkList = blkList (blkList ? ", " : "") sn
+                  if (!blocked) blocked = sn ": блокировка для этого IPv" substr(src, length(src))
+                } else {
+                  limList = limList (limList ? ", " : "") sn
+                }
+              }
+            }
+          }
         }
       }
+      if (/DNSBL database:/ && match($0, /Blacklisted +[0-9]+/)) {
+        x = substr($0, RSTART, RLENGTH); sub(/^Blacklisted +/, "", x)
+        if (x+0 > dnsbl) dnsbl = x+0
+        haveDns = 1
+      }
     }
-    src~/^ipcheck-v/ && /DNSBL database:/ && match($0,/Blacklisted +[0-9]+/){
-      x=substr($0,RSTART,RLENGTH); sub(/^Blacklisted +/,"",x)
-      if(x+0>dnsbl) dnsbl=x+0
-      haveDns=1
-    }
-    src=="ipregion" && match($0,/[0-9]+\/[0-9]+ checks passed/){
-      split(substr($0,RSTART,RLENGTH),v,"/"); passed=v[1]+0; checks=v[2]+0
+    src=="ipregion" {
+      if (!ipCountry && match($0, /registered in[ \t]+[A-Z][A-Z]/)) {
+        ipCountry = substr($0, RSTART+RLENGTH-2, 2)
+      }
+      if (match($0, /[0-9]+\/[0-9]+ checks passed/)) {
+        split(substr($0, RSTART, RLENGTH), v, "/"); passed=v[1]+0; checks=v[2]+0
+      }
     }
     src~/^geocheck/ && $1~/^[0-9]+$/ && $2=="available" {
       geo=$1+0; geoTotal=geo
-      for(i=4;i<NF;i+=3) if($(i+1)=="restricted" || $(i+1)=="blocked") geoTotal+=$i
+      for (i=4; i<NF; i+=3) if ($(i+1)=="restricted" || $(i+1)=="blocked") geoTotal+=$i
     }
-    src=="rkn" && match($0,/OK:[0-9]+[ \t]+BLOCKED:[0-9]+[ \t]+PARTIAL:[0-9]+[ \t]+Total:[0-9]+/){
-      rs=substr($0,RSTART,RLENGTH); split(rs,rv,/[ \t:]+/)
+    src=="rkn" && match($0, /OK:[0-9]+[ \t]+BLOCKED:[0-9]+[ \t]+PARTIAL:[0-9]+[ \t]+Total:[0-9]+/) {
+      rs=substr($0, RSTART, RLENGTH); split(rs, rv, /[ \t:]+/)
       rknOk=rv[2]+0; rknBlk=rv[4]+0; rknPar=rv[6]+0; rknTot=rv[8]+0; haveRkn=1
     }
     END {
-      if(eps){cpu=high(eps,5000,3500,2000,1000,500); cp=sprintf("sysbench  %.0f событий/с",eps)}
-      if(core["Single"]){
-        cp=cp (cp?"  ·  ":"") "GB" gb "  " core["Single"] " / " (core["Multi"]?core["Multi"]:"—")
-        if(!cpu && gb==6) cpu=high(core["Single"],3000,2200,1500,1000,500)
-        if(!cpu && gb==4) cpu=high(core["Single"],7000,5500,4000,2500,1200)
+      # --- CPU ---
+      if (eps) {
+        cpu = high(eps, 5000, 3500, 2000, 1000, 500)
+        cp = sprintf("sysbench %.0f событий/с", eps)
       }
-      if(haveSteal){
-        if(cpu) cpu=min(cpu,low(steal,0.5,1,3,5,10))
-        st=sprintf("Steal: в среднем %.2f%%, пик %.2f%%",steal,peak)
-        if(!cp){cp=st; st=""}
+      if (core["Single"]) {
+        cp = cp (cp ? sep : "") "GB" gb " " core["Single"] " / " (core["Multi"] ? core["Multi"] : "—")
+        if (!cpu && gb==6) cpu = high(core["Single"], 3000, 2200, 1500, 1000, 500)
+        if (!cpu && gb==4) cpu = high(core["Single"], 7000, 5500, 4000, 2500, 1200)
       }
-      if(cpu) note(cpu,steal>3?st:cpu>=4?"Хорошая однопоточная производительность":"Низкий результат однопоточного теста")
-      if(io["Read"] && io["Write"]){
-        disk=high(min(io["Read"],io["Write"]),100000,50000,20000,10000,3000)
-        dp=sprintf("4K  чтение / запись: %.0f / %.0f IOPS",io["Read"],io["Write"])
-        note(disk,sprintf("Диск 4K: минимум %.0f IOPS при чтении и записи",min(io["Read"],io["Write"])))
-      }
-      if(speed){net=high(speed,2000,900,500,200,50); np=sprintf("Лучший узел: ↓ %.1f  ↑ %.1f Мбит/с",down,up)}
-      if(probes){
-        quality=min(low(loss,0,0,0,10,20),low(jitter,1,3,8,15,30))
-        net=net?min(net,quality):quality
-        nx=sprintf("Худшие значения: джиттер %.2f мс, потери %.1f%%",jitter,loss)
-        if(!np) np=sprintf("Мин. средний RTT: %.2f мс · %s · узлов %d/3",rtt,city,probes)
-      }
-      if(net) note(net,probes && (!speed || quality<4)?sprintf("Джиттер до %.2f мс, потери до %.1f%%",jitter,loss):sprintf("До %.0f Мбит/с в обоих направлениях",speed))
-      if(good+bad){passed=good+0; checks=good+bad; source="IPQuality"}
-      else if(checks) source="IP Region"
-      else if(geoTotal){passed=geo; checks=geoTotal; source="GeoCheck"}
-      if(checks){
-        ip=high(100*passed/checks,100,95,85,70,50)
-        iptext=sprintf("%s: пройдено %d из %d проверок",source,passed,checks)
-        if(haveDns){
-          ip=min(ip,low(dnsbl,0,0,1,3,5))
-          ix=sprintf("DNSBL: %d (максимум на один адрес)",dnsbl)
+      if (haveSteal) {
+        stealGrade = low(steal, 0.5, 1, 3, 5, 10)
+        if (cpu) {
+          cpuPre = cpu
+          cpu = min(cpu, stealGrade)
+          cp = cp sep sprintf("steal %.2f%%", steal)
+          if (steal > 3) csub = sprintf("CPU steal %.2f%% (пик %.2f%%) ограничил оценку → %s", steal, peak, letter[cpu])
+          else csub = sprintf("Steal: в среднем %.2f%%, пик %.2f%%", steal, peak)
+        } else {
+          cp = sprintf("Steal: в среднем %.2f%%, пик %.2f%%", steal, peak)
         }
-        if(blocked) note(2,blocked)
-        else note(ip,dnsbl>1?ix:iptext)
       }
-      sum=cpu+disk+net+ip; count=(cpu>0)+(disk>0)+(net>0)+(ip>0)
-      overall=count?int(sum/count+0.5):0
-      if(overall==6 && sum!=6*count) overall=5
-      split("Очень низкая|Низкая|Средняя|Хорошая|Отличная|Высшая",qualityNames,/\|/)
-      baseTitle=count?qualityNames[overall] " оценка":"Недостаточно данных для оценки"
-      subTitle=""
-      if(count && count<4) subTitle="проверено категорий: " count "/4"
-      else if(ip && (ip<=3 || blocked)) subTitle="есть ограничения по IP"
-      else if(net && net<=3) subTitle="проверьте сеть"
-      else if(cpu && cpu<=3) subTitle="проверьте нагрузку на CPU"
-      else if(disk && disk<=3) subTitle="низкая скорость диска"
-      title=subTitle?baseTitle " · " subTitle:baseTitle
-      if(nt<4 && haveSteal && steal<=3) addInfoTip(sprintf("Средний CPU Steal: %.2f%%",steal))
-      if(!nt && haveSteal) addInfoTip(cp)
-      if(nt<4 && ram["read"]) addInfoTip(sprintf("RAM: %.0f / %.0f МиБ/с",ram["read"],ram["write"]))
-      if(!nt) addInfoTip("Смотрите результаты отдельных тестов")
-      grades="CPU " grade(cpu) "    Диск " grade(disk) "    Сеть " grade(net) "    IP " grade(ip)
-      print "  " color("SCRIPTEST","1;34") "  /  Оценка сервера                    Успешно " done "  ·  " elapsed
-      print line "\n"
-      banner(overall)
-      print "\n" line "\n"
-      section("CPU  ",cpu,cp,st)
-      if(ram["read"] && ram["write"]) print "  RAM         " sprintf("Чтение %.0f МиБ/с  ·  запись %.0f МиБ/с\n",ram["read"],ram["write"])
-      section("Диск ",disk,dp,"")
-      section("Сеть ",net,np,nx)
-      section("IP   ",ip,iptext,ix)
-      print line
-      print "  Итог  " grade(overall) "    " (count?sprintf("Среднее %.2f из 6  ·  N/A не учитывается",sum/count):"Нет оценённых категорий")
-      if(issues!=""){n=split(issues,badTests,";"); for(i=1;i<=n;i++) print "  " color(badTests[i],"33")}
-      if(card!=""){
-        hw=""
-        if(sys["CPU"]!=""){
-          cstr=sys["CPU"]; sub(/ [0-9]+-Core Processor/, "", cstr); sub(/ Processor/, "", cstr)
-          hw=cstr
+      if (haveSteal && steal <= 1) addPos(sprintf("Нет CPU steal (ср. %.2f%%, пик %.2f%%) — без признаков оверселла", steal, peak))
+      else if (haveSteal && steal > 3) addNeg(sprintf("Высокий CPU steal: в среднем %.2f%% (пик %.2f%%)", steal, peak))
+      if (cpu >= 4) {
+        if (eps) addPos(sprintf("Быстрый CPU: sysbench %.0f событий/с", eps))
+        else if (core["Single"]) addPos(sprintf("Быстрый CPU: GB%s %s / %s", gb, core["Single"], core["Multi"] ? core["Multi"] : "—"))
+      } else if (cpu > 0 && !(haveSteal && steal > 3)) {
+        addNeg("Низкая однопоточная производительность CPU")
+      }
+
+      # --- Диск ---
+      if (io["Read"] && io["Write"]) {
+        minIo = min(io["Read"], io["Write"])
+        disk = high(minIo, 100000, 50000, 20000, 10000, 3000)
+        dp = fmtIops(io["Read"]) " / " fmtIops(io["Write"]) " IOPS 4K"
+        if (seq["Read"]) {
+          seqStr = seq["Read"] (seq["Write"] ? " / " seq["Write"] : "")
+          dp = dp sep seqStr
         }
-        if(sys["RAM"]!="") hw=hw (hw?" · ":"") sys["RAM"] " RAM"
-        if(sys["Disk /"]!="") hw=hw (hw?" · ":"") sys["Disk /"]
-        if(sys["OS"]!="") hw=hw (hw?" · ":"") sys["OS"]
-        if(sys["TCP CC"]!="") hw=hw (hw?" · ":"") toupper(sys["TCP CC"])
-        print "done=" done > card
-        print "elapsed=" elapsed > card
-        if(hw!="") print "hw=" hw > card
-        if(sys["Date"]!="") print "date=" sys["Date"] > card
-        print "overall=" (overall+0) > card
-        print "avg=" sprintf("%.2f", count?sum/count:0) > card
-        print "count=" (count+0) > card
-        print "title=" baseTitle > card
-        if(subTitle!="") print "subtitle=" subTitle > card
-        for(i=1;i<=nt && i<=4;i++) print "tip=" tipKind[i] "\t" tipRaw[i] > card
-        print "cat=CPU\t" (cpu+0) "\t" cp "\t" st > card
-        print "cat=Диск\t" (disk+0) "\t" dp "\t" (dp?"по данным YABS (fio)":"") > card
-        print "cat=Сеть\t" (net+0) "\t" np "\t" nx > card
-        print "cat=IP\t" (ip+0) "\t" iptext "\t" ix > card
-        if(ram["read"] && ram["write"]) print "ram=" sprintf("Чтение %.0f · запись %.0f МиБ/с",ram["read"],ram["write"]) > card
-        if(haveRkn && rknTot>0) print "rkn=" rknOk "\t" rknBlk "\t" rknPar "\t" rknTot > card
-        if(issues!=""){n=split(issues,badTests,";"); for(i=1;i<=n;i++) print "issue=" badTests[i] > card}
-        close(card)
+        if (disk >= 4) addPos(sprintf("Быстрый диск 4K: %s / %s IOPS", fmtIops(io["Read"]), fmtIops(io["Write"])))
+        else addNeg(sprintf("Медленный диск 4K: %s / %s IOPS", fmtIops(io["Read"]), fmtIops(io["Write"])))
+      }
+
+      # --- Сеть ---
+      if (nqDown > 0) {
+        nqSpd = (nqUp > 0 ? min(nqDown, nqUp) : nqDown)
+        if (nqSpd > speed) { down = nqDown; up = nqUp; speed = nqSpd }
+      }
+      if (speed) {
+        net = high(speed, 2000, 900, 500, 200, 50)
+        if (up > 0) np = sprintf("↓ %.1f  ↑ %.1f Мбит/с", down, up)
+        else np = sprintf("↓ %.1f Мбит/с", down)
+        if (haveBloat) np = np sep sprintf("bloat +%.0f мс", bloat)
+      }
+      if (probes) {
+        quality = min(low(loss, 0, 0, 0, 10, 20), low(jitter, 1, 3, 8, 15, 30))
+        net = (net ? min(net, quality) : quality)
+        if (!np) {
+          np = sprintf("Мин. RTT %.2f мс (%s)", rtt, city) sep sprintf("узлов %d/%d", probes, probesTot ? probesTot : probes)
+          if (haveBloat) np = np sep sprintf("bloat +%.0f мс", bloat)
+        }
+        nx = sprintf("джиттер %.2f мс · потери %.1f%%", jitter, loss)
+        if (speed && city != "") nx = sprintf("RTT %.1f мс (%s) · ", rtt, city) nx
+      }
+      if (net >= 4) {
+        if (speed) addPos(sprintf("Быстрая сеть: до %.0f Мбит/с%s", speed, haveBloat ? sprintf(" (bloat +%.0f мс)", bloat) : ""))
+        else addPos(sprintf("Стабильная сеть: джиттер %.2f мс, потери %.1f%%", jitter, loss))
+      } else if (net > 0) {
+        if (probes && (!speed || quality < 4)) addNeg(sprintf("Нестабильная сеть: джиттер %.2f мс, потери %.1f%%", jitter, loss))
+        else addNeg(sprintf("Низкая скорость сети: до %.0f Мбит/с", speed))
+      }
+
+      # --- IP ---
+      if (good + bad) { passed = good + 0; checks = good + bad; source = "IPQuality" }
+      else if (checks) source = "IP Region"
+      else if (geoTotal) { passed = geo; checks = geoTotal; source = "GeoCheck" }
+      if (checks) {
+        ip = high(100 * passed / checks, 100, 95, 85, 70, 50)
+        iptext = ""
+        if (ipCountry != "") iptext = ipCountry
+        if (ipType != "") iptext = iptext (iptext ? sep : "") ipType
+        okTag = (passed == checks ? " " color("ok", okC) : "")
+        iptext = iptext (iptext ? sep : "") sprintf("%s: пройдено %d из %d%s", source, passed, checks, okTag)
+        if (haveDns) {
+          ip = min(ip, low(dnsbl, 0, 0, 1, 3, 5))
+          iptext = iptext sep sprintf("DNSBL %d", dnsbl)
+          if (dnsbl > 0) ix1 = sprintf("DNSBL: %d (максимум на один адрес)", dnsbl)
+        }
+        if (blkList != "") ix2 = "блокировки: " blkList (limList ? " · ограничено: " limList : "")
+        else if (limList != "") ix2 = "ограничения: " limList
+        if (blocked) addNeg(blocked)
+        else if (dnsbl > 1) addNeg(sprintf("IP в чёрных списках DNSBL: %d", dnsbl))
+        else if (ip >= 5) addPos(sprintf("Чистый IP: %d/%d проверок %s%s", passed, checks, source, haveDns && dnsbl==0 ? ", DNSBL 0" : ""))
+        else if (ip <= 3) addNeg(sprintf("%s: пройдено %d из %d проверок", source, passed, checks))
+        else addPos(sprintf("%s: пройдено %d из %d проверок", source, passed, checks))
+      }
+
+      if (haveRkn && rknTot > 0 && rknBlk > 0) {
+        addNeg(sprintf("РКН/ТСПУ: заблокировано %d из %d", rknBlk, rknTot))
+      }
+
+      # --- Общий балл и причина снижения ---
+      sum = cpu + disk + net + ip
+      count = (cpu>0) + (disk>0) + (net>0) + (ip>0)
+      overall = (count ? int(sum / count + 0.5) : 0)
+      if (overall == 6 && sum != 6 * count) overall = 5
+
+      # Ищем самую слабую категорию, если она тянет итог вниз.
+      weakName = ""; weakG = 9
+      if (cpu > 0 && cpu < weakG)  { weakG = cpu;  weakName = "CPU" }
+      if (disk > 0 && disk < weakG) { weakG = disk; weakName = "Диск" }
+      if (net > 0 && net < weakG)  { weakG = net;  weakName = "Сеть" }
+      if (ip > 0 && ip < weakG)    { weakG = ip;   weakName = "IP" }
+
+      split("Очень низкая|Низкая|Средняя|Хорошая|Отличная|Высшая", qNames, /\|/)
+      baseTitle = (count ? qNames[overall] " оценка" : "Недостаточно данных для оценки")
+      subTitle = ""
+      if (count && count < 4) subTitle = "проверено категорий: " count "/4"
+      else if (weakG <= 3 && weakName == "Сеть") subTitle = "проверьте сеть"
+      else if (weakG <= 3 && weakName == "CPU") subTitle = "проверьте нагрузку на CPU"
+      else if (weakG <= 3 && weakName == "Диск") subTitle = "низкая скорость диска"
+      else if (ip && (ip <= 3 || blocked)) subTitle = "есть ограничения по IP"
+      else if (net && net <= 3) subTitle = "проверьте сеть"
+      else if (cpu && cpu <= 3) subTitle = "проверьте нагрузку на CPU"
+      else if (disk && disk <= 3) subTitle = "низкая скорость диска"
+      else if (overall == 6) subTitle = "сервер без слабых мест"
+      else if (overall == 5) subTitle = "все категории в норме"
+      else if (overall == 4) subTitle = "надёжный сервер с мелкими нюансами"
+      headline = (subTitle ? baseTitle " — " subTitle : baseTitle)
+
+      # Собираем до 6 буллетов: сначала ✓, затем ✗, при нехватке — инфо.
+      if (ram["read"] && ram["write"] && npos + nneg < 4) {
+        addInfo(sprintf("RAM: чтение %.0f · запись %.0f МиБ/с", ram["read"], ram["write"]))
+      }
+      if (!npos && !nneg && !ninf) addInfo("Смотрите результаты отдельных тестов")
+      for (i = 1; i <= npos && ntips < 6; i++) tips[++ntips] = pos[i]
+      for (i = 1; i <= nneg && ntips < 6; i++) tips[++ntips] = neg[i]
+      for (i = 1; i <= ninf && ntips < 6; i++) tips[++ntips] = inf[i]
+
+      gradesLine = color("CPU", dim) " " grade(cpu) sep color("Диск", dim) " " grade(disk) \
+        sep color("Сеть", dim) " " grade(net) sep color("IP", dim) " " grade(ip)
+
+      # --- Верхняя рамка ---
+      gBadge = " Итог " (overall ? letter[overall] : "—") " "
+      hdrL = color("✶", starC) " " color("Вердикт", htitle)
+      tfill = W - 6 - vislen(hdrL) - vislen(gBadge)
+      if (tfill < 2) tfill = 2
+      print color("╭─ ", bdr) hdrL " " color(rep("─", tfill), bdr) " " color(gBadge, badge[overall]) color(" ─╮", bdr)
+
+      # --- Hero-блок (5×5 буква + заголовок + буллеты) ---
+      hero(overall)
+      box("")
+
+      # --- Таблица категорий ---
+      row("CPU", cpu, cp, csub, "")
+      if (ram["read"] && ram["write"]) {
+        row("RAM", -1, sprintf("Чтение %.0f МиБ/с", ram["read"]) sep sprintf("запись %.0f МиБ/с", ram["write"]), "", "")
+      }
+      row("Диск", disk, dp, "", "")
+      row("Сеть", net, np, nx, "")
+      row("IP", ip, iptext, ix1, ix2)
+      if (haveRkn && rknTot > 0) {
+        rknTxt = color(sprintf("%d/%d доступно", rknOk, rknTot), rknBlk==0 ? okC : "")
+        if (rknBlk > 0) rknTxt = rknTxt sep color(rknBlk " блок", badC)
+        if (rknPar > 0) rknTxt = rknTxt sep color(rknPar " частично", warnC)
+        row("РКН", -1, rknTxt, "", "")
+      }
+
+      box("")
+
+      # --- Итоговая строка ---
+      if (count) {
+        why = ""
+        if (count > 1 && weakG <= 3 && weakG < overall) {
+          why = sprintf("тянет вниз %s %s · ", weakName, letter[weakG])
+        } else if (count > 1 && weakG < overall) {
+          why = sprintf("слабее остальных %s %s · ", weakName, letter[weakG])
+        }
+        footSum = sprintf("%sсреднее %.2f из 6 · N/A не учитывается", why, sum / count)
+      } else {
+        footSum = "Нет оценённых категорий"
+      }
+      box(padR(color("Итог", dim), 6) padR(grade(overall), 4) color("└→ ", dim) color(viscut(footSum, W - 17), dim))
+      if (issues != "") {
+        ni = split(issues, badTests, ";")
+        iss = ""
+        for (i = 1; i <= ni; i++) iss = iss (iss ? " · " : "") badTests[i]
+        box(rep(" ", 10) color("└→ ", warnC) color(viscut("проблемы: " iss, W - 17), warnC))
+      }
+
+      # --- Нижняя рамка с железом (без IP/hostname) и статистикой прогона ---
+      hw = ""
+      if (sys["CPU"] != "") {
+        cstr = sys["CPU"]; sub(/ [0-9]+-Core Processor/, "", cstr); sub(/ Processor/, "", cstr)
+        hw = cstr
+      }
+      if (sys["RAM"] != "")    hw = hw (hw ? " · " : "") sys["RAM"]
+      if (sys["Disk /"] != "") hw = hw (hw ? " · " : "") sys["Disk /"]
+      if (sys["OS"] != "")     hw = hw (hw ? " · " : "") sys["OS"]
+      if (sys["TCP CC"] != "") hw = hw (hw ? " · " : "") toupper(sys["TCP CC"])
+      meta = done " · " elapsed
+      if (hw != "") {
+        maxHw = W - 9 - vislen(meta)
+        hwCut = viscut(hw, maxHw)
+        bfill = W - 6 - vislen(hwCut) - vislen(meta)
+        if (bfill < 2) bfill = 2
+        print color("╰─ ", bdr) color(hwCut, dim) " " color(rep("─", bfill), bdr) " " color(meta, dim) color(" ─╯", bdr)
+      } else {
+        bfill = W - 3 - vislen(meta)
+        if (bfill < 2) bfill = 2
+        print color("╰" rep("─", bfill), bdr) " " color(meta, dim) color(" ─╯", bdr)
       }
     }' "${logs[@]}"
 }
 
 make_verdict() {
   collect_results
-  local card=""
-  if (( MAKE_PNG )); then
-    card="$(mktemp)" || card=""
-  fi
-  if ! write_verdict "$card" > "$OUT/summary.txt"; then
-    [ -z "$card" ] || rm -f -- "$card"
-    die "Не удалось записать сводку."
-  fi
+  write_verdict > "$OUT/summary.txt" || die "Не удалось записать сводку."
   REPORT_LOGS=(summary.txt "${REPORT_LOGS[@]}")
   local -a previous=("${REPORT_IMAGES[@]}")
   REPORT_IMAGES=()
-  SUMMARY_CARD="$card"
   render_pngs summary.txt
-  SUMMARY_CARD=""
-  [ -z "$card" ] || rm -f -- "$card"
   REPORT_IMAGES+=("${previous[@]}")
   info "Успешно: $TESTS_OK/${#SELECTED[@]} · время тестов: $(format_duration "$TESTS_ELAPSED")"
 }
