@@ -25,14 +25,14 @@ const (
 	footerBottom   = 20.0
 	maxWidth       = 11000
 	maxHeight      = 180000
-	maxPixels      = 200_000_000
+	maxPixels      = 310_000_000
 )
 
 type renderer struct {
-	t       theme
-	rows    [][]cell
-	scale   float64
-	version string
+	t        theme
+	rows     [][]cell
+	scale    float64
+	verLabel string
 
 	w, h int
 
@@ -103,8 +103,12 @@ func newRenderer(t theme, rows [][]cell, cols int, scale int, version string) (*
 	if adv <= 0 {
 		return nil, errors.New("шрифт не даёт ширину символа")
 	}
+	verLabel := " scriptest"
+	if version != "" {
+		verLabel += " v" + version
+	}
 	r := &renderer{
-		t: t, rows: rows, scale: s, version: version,
+		t: t, rows: rows, scale: s, verLabel: verLabel,
 		body: body, foot: foot,
 		radius: cornerRadius * s,
 		border: math.Max(1, s),
@@ -124,11 +128,7 @@ func newRenderer(t theme, rows [][]cell, cols int, scale int, version string) (*
 		}
 		r.promoW += it.gap * s
 	}
-	verLabel := " scriptest"
-	if version != "" {
-		verLabel += " v" + version
-	}
-	leftW := measureFoot(foot, ">_"+verLabel)
+	leftW := measureFoot(foot, ">_"+r.verLabel)
 	need := leftW + footerGap*s + r.promoW
 	winW := math.Max(minWindowWidth*s, float64(cols)*adv+2*padX*s)
 	if need > winW {
@@ -311,8 +311,11 @@ func (r *renderer) drawText(buf []byte, y int) {
 }
 
 func (r *renderer) drawCellFg(buf []byte, y int, x float64, baseline int, c cell) {
+	hasChar := c.char != ' ' && c.char != 0
+	if !hasChar && !c.underline && !c.strike {
+		return
+	}
 	x0 := int(math.Round(x))
-	x1 := int(math.Round(x + r.advPx))
 	fg, bg := c.fg, c.bg
 	if c.reverse {
 		if bg.A == 0 {
@@ -327,7 +330,7 @@ func (r *renderer) drawCellFg(buf []byte, y int, x float64, baseline int, c cell
 		}
 		fg = mix(fg, back, 0.45)
 	}
-	if c.char != ' ' && c.char != 0 {
+	if hasChar {
 		g := r.body.glyph(c.char)
 		if g.mask != nil {
 			gx := x0 + g.offX
@@ -339,13 +342,16 @@ func (r *renderer) drawCellFg(buf []byte, y int, x float64, baseline int, c cell
 			}
 		}
 	}
-	thick := int(r.scale)
-	if c.underline && y >= baseline+2*thick && y < baseline+3*thick {
-		fillSpan(buf, x0, x1, fg)
-	}
-	strikeY := baseline - int(0.32*bodyFontSize*r.scale)
-	if c.strike && y >= strikeY && y < strikeY+thick {
-		fillSpan(buf, x0, x1, fg)
+	if c.underline || c.strike {
+		x1 := int(math.Round(x + r.advPx))
+		thick := int(r.scale)
+		if c.underline && y >= baseline+2*thick && y < baseline+3*thick {
+			fillSpan(buf, x0, x1, fg)
+		}
+		strikeY := baseline - int(0.32*bodyFontSize*r.scale)
+		if c.strike && y >= strikeY && y < strikeY+thick {
+			fillSpan(buf, x0, x1, fg)
+		}
 	}
 }
 
@@ -379,11 +385,7 @@ func (r *renderer) drawFooter(buf []byte, y int) {
 	}
 	x := r.footerX
 	x = r.drawString(buf, y, x, base, ">_", r.t.accent, false)
-	verLabel := " scriptest"
-	if r.version != "" {
-		verLabel += " v" + r.version
-	}
-	r.drawString(buf, y, x, base, verLabel, r.t.footer, false)
+	r.drawString(buf, y, x, base, r.verLabel, r.t.footer, false)
 
 	x = r.winR - r.promoW
 	cy := r.footerBase - 0.35*footerFontSize*r.scale

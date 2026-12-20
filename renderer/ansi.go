@@ -183,11 +183,11 @@ func layout(r io.Reader, t theme, version string) ([][]cell, int, error) {
 			return nil, 0, errors.New("лог слишком длинный для одного PNG")
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, 0, err
-	}
 	if input.N == 0 {
 		return nil, 0, errors.New("лог больше 8 МиБ")
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, 0, err
 	}
 	if width == 0 {
 		return nil, 0, errors.New("пустой лог")
@@ -225,16 +225,19 @@ func skipEscape(line string, s *style, t theme) string {
 		}
 		return ""
 	}
-	// Последовательности nF (например ESC ( B из tput sgr0): промежуточные 0x20..0x2F + финальный байт.
+	// Последовательности nF (например ESC ( B из tput sgr0): промежуточные 0x20..0x2F + финальный 0x30..0x7E.
 	if line[1] >= 0x20 && line[1] <= 0x2f {
 		j := 2
 		for j < len(line) && line[j] >= 0x20 && line[j] <= 0x2f {
 			j++
 		}
-		if j < len(line) {
+		if j < len(line) && line[j] >= 0x30 && line[j] <= 0x7e {
 			return line[j+1:]
 		}
-		return ""
+		return line[j:]
 	}
-	return line[2:]
+	if line[1] >= 0x30 && line[1] <= 0x7e {
+		return line[2:]
+	}
+	return line[1:]
 }

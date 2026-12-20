@@ -73,24 +73,40 @@ func TestLayoutKeepsColorAcrossWrap(t *testing.T) {
 
 func TestLayoutDropsControlSequences(t *testing.T) {
 	dark := themes["dark"]
-	rows, cols, err := layout(strings.NewReader("\x1b[2K\x1b[1Aab\x1b]0;title\x07\x1b(B\x1bPignored\x1b\\c\ufe0f\u0085\n"), dark, "")
+	rows, cols, err := layout(strings.NewReader("\x1b[2K\x1b[1Aab\x1b]0;title\x07\x1b(B\x1bPignored\x07still\x1b\\c\ufe0f\u0085\n"), dark, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cols != 3 || string([]rune{rows[0][0].char, rows[0][1].char, rows[0][2].char}) != "abc" {
 		t.Fatalf("управляющие последовательности остались в тексте: cols=%d", cols)
 	}
+	// Неполный nF/ESC не должен резать UTF-8 и глотать следующий ESC.
+	rows, _, err = layout(strings.NewReader("\x1b(\x1b[31mR\x1b(П\x1b\x1b[32mG\x1bЯ\n"), dark, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := []rune{rows[0][0].char, rows[0][1].char, rows[0][2].char, rows[0][3].char}
+	if string(got) != "RПGЯ" || rows[0][0].fg != dark.palette[1] || rows[0][2].fg != dark.palette[2] {
+		t.Fatalf("неполный ESC повредил текст или цвет: %q %+v %+v", string(got), rows[0][0], rows[0][2])
+	}
 }
 
 func TestLayoutSGRPartialAndLongParams(t *testing.T) {
 	dark := themes["dark"]
-	// Ведущий сброс 0 должен применяться даже если дальше встретится неизвестный код.
-	rows, _, err := layout(strings.NewReader("\x1b[31mR\x1b[0;999mN\x1b["+strings.Repeat("0;", 100)+"32mG\n"), dark, "")
+	// Ведущий сброс 0 должен применяться и при неизвестном коде, и при >32 параметрах (32-й+ код отбрасывается).
+	rows, _, err := layout(strings.NewReader("\x1b[31mR\x1b[0;999mN\x1b[31m\x1b["+strings.Repeat("0;", 100)+"32mG\n"), dark, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rows[0][0].fg != dark.palette[1] || rows[0][1].fg != dark.text {
-		t.Fatalf("ведущий сброс SGR не сработал: %+v %+v", rows[0][0], rows[0][1])
+	if rows[0][0].fg != dark.palette[1] || rows[0][1].fg != dark.text || rows[0][2].fg != dark.text {
+		t.Fatalf("сброс SGR не сработал: %+v %+v %+v", rows[0][0], rows[0][1], rows[0][2])
+	}
+}
+
+func TestLayoutRejectsOversizedSingleLine(t *testing.T) {
+	_, _, err := layout(strings.NewReader(strings.Repeat("x", maxInput+10)), themes["dark"], "")
+	if err == nil || !strings.Contains(err.Error(), "8 МиБ") {
+		t.Fatalf("ожидалась ошибка лимита 8 МиБ, получено: %v", err)
 	}
 }
 

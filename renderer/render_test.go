@@ -162,7 +162,20 @@ func TestRendererAcceptsMaxRowsAndScales(t *testing.T) {
 			t.Fatalf("newRenderer(scale=%d, cols=%d): %v", scale, wideCols, err)
 		}
 	}
-	// Бомба из 1500 широких строк на scale=2 превышает maxPixels и должна отклоняться.
+	// Обычный лог 1500×120 на scale=2 должен укладываться в maxPixels.
+	var regular strings.Builder
+	regRow := strings.Repeat("a", columns) + "\n"
+	for range maxRows {
+		regular.WriteString(regRow)
+	}
+	regRows, regCols, err := layout(strings.NewReader(regular.String()), themes["dark"], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newRenderer(themes["dark"], regRows, regCols, 2, "0.5.1"); err != nil {
+		t.Fatalf("обычный лог %dx%d на scale=2 отклонён: %v", maxRows, columns, err)
+	}
+	// Бомба из 1500 широких строк (192 кол.) на scale=2 превышает maxPixels и должна отклоняться.
 	var bomb strings.Builder
 	row := "│" + strings.Repeat("x", tableColumns-1) + "\n"
 	for range maxRows {
@@ -172,24 +185,90 @@ func TestRendererAcceptsMaxRowsAndScales(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := newRenderer(themes["dark"], bombRows, bombCols, 2, "0.5.0"); err == nil {
+	if _, err := newRenderer(themes["dark"], bombRows, bombCols, 2, "0.5.1"); err == nil {
 		t.Fatal("огромное полотно (>maxPixels) не отклонено")
 	}
 }
 
-func TestGlyphCacheSharesNotdef(t *testing.T) {
+func TestGlyphCacheSharesNotdefAndCapsSize(t *testing.T) {
 	g, err := newGlyphs(22)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Неизвестные руны не должны раздувать map-кэш копиями .notdef.
-	before := len(g.cache)
 	a := g.glyph(0xE100)
 	b := g.glyph(0xE101)
-	if len(g.cache) != before {
-		t.Fatalf("кэш вырос на неизвестных рунах: было %d, стало %d", before, len(g.cache))
+	if a.mask == nil {
+		t.Fatal(".notdef маска пуста")
 	}
 	if a.mask != b.mask {
 		t.Fatal("неизвестные руны не переиспользуют общую маску .notdef")
+	}
+	for i := range maxGlyphCache + 500 {
+		gl := g.glyph(rune(0xF0000 + i))
+		if gl.mask != a.mask {
+			t.Fatal("неизвестная руна получила отдельную маску вместо .notdef")
+		}
+	}
+	if len(g.cache) > maxGlyphCache {
+		t.Fatalf("кэш превысил лимит %d: %d", maxGlyphCache, len(g.cache))
+	}
+}
+
+func TestRenderBoldBgDimStrikeAndEmptyVersion(t *testing.T) {
+	dark := themes["dark"]
+	// Пустая версия не рисует лишнюю "v".
+	rows, cols, err := layout(strings.NewReader("OK\n"), dark, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rNoVer, err := newRenderer(dark, rows, cols, 1, "")
+	if err != nil || rNoVer.verLabel != " scriptest" {
+		t.Fatalf("неверная подпись без версии: %q, err=%v", rNoVer.verLabel, err)
+	}
+
+	// Dim + зачёркивание на scale=2: толщина линии 2 px, цвет приглушён.
+	rows, cols, err = layout(strings.NewReader("\x1b[2;9;31mA\x1b[0m\n"), dark, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := newRenderer(dark, rows, cols, 2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDim := mix(dark.palette[1], dark.window, 0.45)
+	baseline := int(r.baseline0 + 0.5)
+	strikeY := baseline - int(0.32*bodyFontSize*r.scale)
+	buf := make([]byte, r.w*4)
+	px := int(r.textX+0.5) * 4
+	for dy := range 2 {
+		r.renderRow(buf, strikeY+dy)
+		if buf[px] != wantDim.R || buf[px+1] != wantDim.G || buf[px+2] != wantDim.B {
+			t.Fatalf("dim+strike строка +%d: got %d,%d,%d want %d,%d,%d",
+				dy, buf[px], buf[px+1], buf[px+2], wantDim.R, wantDim.G, wantDim.B)
+		}
+	}
+
+	// Двухпроходная отрисовка: bold-глиф перед ячейкой с фоном не затирается её фоном.
+	rows, cols, err = layout(strings.NewReader("\x1b[1;38;2;255;255;255m█\x1b[0;48;2;0;0;200m \x1b[0m\n"), dark, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := newRenderer(dark, rows, cols, 2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf2 := make([]byte, r2.w*4)
+	xNext := int(r2.textX + r2.advPx + 0.5)
+	blended := false
+	for y := int(r2.textTop); y < int(r2.textTop+r2.lh); y++ {
+		r2.renderRow(buf2, y)
+		i := xNext * 4
+		if buf2[i] > 0 || buf2[i+1] > 0 {
+			blended = true
+			break
+		}
+	}
+	if !blended {
+		t.Fatal("фон соседней ячейки затёр выступ bold-глифа")
 	}
 }

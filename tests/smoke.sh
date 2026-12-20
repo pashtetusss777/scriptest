@@ -363,15 +363,15 @@ chmod +x "$ipcheck_stub"
   OUT="$(mktemp -d "$scratch/rkn-XXXXXX")" || exit 1
   MAKE_PNG=0
   RESULTS=()
-  wget() {
-    [[ "$*" == '-q -T 15 -O- https://censorcheck.tlab.pw' ]] || return 1
+  curl() {
+    [[ "$*" == '-fsSL --connect-timeout 15 --max-time 60 https://censorcheck.tlab.pw' ]] || return 1
     echo 'printf "\033[32mOK:10\033[0m  BLOCKED:2  PARTIAL:1  Total:13\n"'
   }
-  export -f wget
+  export -f curl
   run_test_by_id rkn
   [[ "${RESULTS[0]}" == 'rkn|OK|'* ]] &&
     grep -qF $'\033[32mOK:10\033[0m  BLOCKED:2' "$OUT/rkn.txt" || exit 1
-  wget() { echo 'echo incomplete-script-ran'; return 4; }
+  curl() { echo 'echo incomplete-script-ran'; return 22; }
   run_test_by_id rkn
   [[ "${RESULTS[1]}" == 'rkn|FAILED|'* ]] &&
     ! grep -qF 'incomplete-script-ran' "$OUT/rkn.txt" && ! compgen -G "$OUT/.bench-*" >/dev/null
@@ -380,9 +380,9 @@ chmod +x "$ipcheck_stub"
   OUT="$(mktemp -d "$scratch/speed-ru-XXXXXX")" || exit 1
   MAKE_PNG=0
   RESULTS=()
-  wget() {
+  curl() {
     case "$*" in
-      '-q -T 15 -O- https://bench.tlab.pw'|'-q -T 15 -O- https://speed.tlab.pw')
+      '-fsSL --connect-timeout 15 --max-time 60 https://bench.tlab.pw'|'-fsSL --connect-timeout 15 --max-time 60 https://speed.tlab.pw')
         cat <<'SH'
 if grep -qa container=lxc /proc/1/environ; then virt=LXC; else virt=Dedicated; fi
 printf 'Virt: %s\n' "$virt"
@@ -398,7 +398,7 @@ SH
     fi
     command grep "$@"
   }
-  export -f wget grep
+  export -f curl grep
   run_test_by_id speed-ru
   [[ "${RESULTS[0]}" == 'speed-ru|OK|'* ]] &&
     grep -qF 'Virt: Dedicated' "$OUT/speed-ru.txt" &&
@@ -484,10 +484,10 @@ grep -qxF $'\033[36mURL\033[0m' "$scratch/sanitized.txt" ||
 printf '\033[41;37;1mBADGE\033[0m\n' | sanitize_stream > "$scratch/sanitized.txt"
 grep -qF $'\033[41;37;1mBADGE\033[0m' "$scratch/sanitized.txt" ||
   die "Стандартный фон не сохранился для палитры темы."
-timeout 5 bash -c 'source ./scriptest.sh; printf "DROP\n\033[999999999AOK_FAST\nA\033[K\bB\n" | sanitize_stream' > "$scratch/sanitized.txt" ||
+timeout 5 bash -c 'source ./scriptest.sh; printf "DROP\n\033[999999999AOK_FAST\nA\033[K\bB\n\033[32mA\033[0m\bC\n" | sanitize_stream' > "$scratch/sanitized.txt" ||
   die "sanitize_stream завис на большом CSI A."
-[[ "$(cat "$scratch/sanitized.txt")" == $'OK_FAST\nB' ]] ||
-  die "sanitize_stream неверно обработал CSI A или backspace через буфер."
+[[ "$(cat "$scratch/sanitized.txt")" == $'OK_FAST\nB\n\033[32m\033[0mC' ]] ||
+  die "sanitize_stream неверно обработал CSI A или backspace через буфер/SGR."
 [[ "$(status_from_rc 143 "$scratch/sanitized.txt")" == TIMEOUT ]] ||
   die "Код 143 (BusyBox timeout) не распознан как TIMEOUT."
 printf '%s\n' 'if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then' |
@@ -593,12 +593,14 @@ LOG
     grep -qF 'DNSBL: 2' <<< "$verdict_gb5"
 ) || die "Оценки по YABS, IPQuality или недоступным данным неверны."
 (
-  # Проверяем bench_steal при отрицательной дельте idle (Linux NO_HZ) и upload >900 Мбит/с в bench_quality.
+  # Проверяем bench_steal при отрицательной дельте total (Linux NO_HZ), upload >900 Мбит/с,
+  # upload с таймаутом curl (код 28 на каналах <165 Мбит/с) и TCP-fallback при 0.001 0.001.
   head() {
     if [[ "$*" == '-n 1 /proc/stat' ]]; then
       sample=$(( ${sample:-0}+1 ))
       if (( sample == 3 )); then
-        echo "cpu 300 0 0 90 0 0 0 9 0 0"
+        # total=299 < 306 у sample=2: без обрезки отрицательной дельты idle тест падает.
+        echo "cpu 202 0 0 90 0 0 0 7 0 0"
       else
         echo "cpu $((sample*100)) 0 0 $((sample*50)) 0 0 0 $((sample*3)) 0 0"
       fi
@@ -612,15 +614,37 @@ LOG
   }
   curl() {
     case "$*" in
-      *"__up"*) sleep 0.2; printf '200 16777216 0.02 0.01\n' ;;
+      *"__up"*) sleep 0.2; printf '200 16777216 0.02 0.01' ;;
       *)        sleep 0.2; printf '200 25000000 0.02\n' ;;
     esac
   }
   export -f ping curl
   out_nq="$(bench_quality)" || exit 1
   ul_mbps="$(sed -E $'s/\033\\[[0-9;]*m//g' <<< "$out_nq" | awk '/ОТДАЧА/ && match($0, /[0-9]+ Мбит\/с/) { print substr($0, RSTART, RLENGTH)+0; exit }')"
-  (( ul_mbps > 900 ))
-) || die "bench_steal (NO_HZ) или многопоточный upload >900 Мбит/с в bench_quality не сработали."
+  (( ul_mbps > 900 )) || exit 1
+  # Медленный канал (<165 Мбит/с): POST обрывается по --max-time (код 28, http_code=000).
+  curl() {
+    case "$*" in
+      *"__up"*) sleep 0.2; printf '000 3000000 0.02 0.01'; return 28 ;;
+      *)        sleep 0.2; printf '200 2500000 0.02\n' ;;
+    esac
+  }
+  export -f curl
+  out_slow="$(bench_quality)" || exit 1
+  ul_slow="$(sed -E $'s/\033\\[[0-9;]*m//g' <<< "$out_slow" | awk '/ОТДАЧА/ && match($0, /[0-9]+ Мбит\/с/) { print substr($0, RSTART, RLENGTH)+0; exit }')"
+  (( ul_slow > 50 )) || exit 1
+  # TCP-fallback при закрытом ICMP и старом curl (<7.61: 0.001 0.001).
+  ping() { return 1; }
+  curl() {
+    case "$*" in
+      *"time_namelookup"*) printf '0.001 0.001' ;;
+      *) return 1 ;;
+    esac
+  }
+  export -f ping curl
+  out_tcp="$(bench_quality)" || exit 1
+  grep -qF 'ICMP/TCP' <<< "$out_tcp"
+) || die "bench_steal (NO_HZ) или режимы upload/TCP-fallback в bench_quality не сработали."
 (
   # Проверяем dnf_install: живой вывод лога, ретрай по IPv4 и причина ошибки при сбое.
   PKG=dnf; SUDO=""
@@ -648,11 +672,74 @@ SH
     grep -qF 'No match for argument: zip' "$scratch/dnf-fail.out" &&
     [[ "$PKG_ERR" == *'No match for argument: zip'* ]]
 ) || die "dnf_install не вывел лог, не повторил по IPv4 или потерял ошибку."
+(
+  # Проверяем pkg_run с SUDO (живой вывод через подоболочку + код возврата) и run_job без timeout.
+  fake="$scratch/fakesudo"
+  mkdir -p "$fake" || exit 1
+  cat > "$fake/sudo" <<'SH'
+#!/bin/sh
+printf 'SUDO_LINE_1\n'
+sleep 0.2
+exec "$@"
+SH
+  chmod +x "$fake/sudo" || exit 1
+  SUDO="$fake/sudo"
+  out="$(pkg_run "sudo test" 10 sh -c 'printf "SUDO_LINE_2\n"')" || exit 1
+  [[ "$out" == *'SUDO_LINE_1'* && "$out" == *'SUDO_LINE_2'* ]] || exit 1
+  OUT="$(mktemp -d "$scratch/notmo-XXXXXX")" || exit 1
+  STDBUF_OK=0
+  command() { [[ "$1" == -v && "$2" == timeout ]] && return 1; builtin command "$@"; }
+  : > "$OUT/notmo.txt"
+  run_job notmo 'Без timeout' 5 'echo NOTMO_OK' "$OUT/notmo.txt" &&
+    grep -qxF NOTMO_OK "$OUT/notmo.txt"
+) || die "pkg_run с SUDO или run_job без timeout не сработали."
+# Ctrl+C внутри main(): cleanup_all должен удалить пустой лог прерванного теста.
+cat > "$scratch/main-int.sh" <<'SH'
+source ./scriptest.sh
+install_deps() { :; }
+curl() { echo 203.0.113.1; }
+run_test_by_id() { run_test sysbench 'sysbench' 30 'echo $$ > "$SMOKE_DIR/main-ready"; exec sleep 30'; }
+main --no-png --only sysbench --workdir "$SMOKE_DIR/main-int-out"
+SH
+(
+  for ((i=0; i<400; i++)); do [[ ! -s "$scratch/main-ready" ]] || break; sleep .05; done
+  printf '\003'
+  sleep 1
+) | timeout 20 script -qec 'bash "$TMPDIR/main-int.sh"' /dev/null > "$scratch/main-int.log"
+[[ $? == 130 && -s "$scratch/main-ready" && ! -e "$scratch/main-int-out/sysbench.txt" ]] ||
+  die "Ctrl+C через main() оставил пустой лог теста."
 if [[ -n "${GITHUB_ACTIONS:-}" && -z "${SCRIPTEST_RENDER:-}" && -z "$RENDER_DIR" ]]; then
   die "CI не скачал рендерер."
 fi
 printf 'same\n' > "$scratch/same.txt"
 render_image "$scratch/same.txt" "$scratch/same.png" || die "Рендерер не нарисовал контрольный PNG."
+(
+  # BusyBox-режим make_zip: без unzip -Z1 и без ln -T.
+  parent="$(mktemp -d "$scratch/bbzip-XXXXXX")" || exit 1
+  OUT="$parent/out"
+  mkdir -p "$OUT" || exit 1
+  cp "$scratch/same.png" "$OUT/sysinfo.png" || exit 1
+  echo log > "$OUT/sysinfo.txt"
+  REPORT_IMAGES=(sysinfo.png)
+  REPORT_LOGS=(sysinfo.txt)
+  OUT_CREATED=1
+  fake="$scratch/fakebb"
+  mkdir -p "$fake" || exit 1
+  real_unzip="$(command -v unzip)"
+  real_ln="$(command -v ln)"
+  cat > "$fake/unzip" <<SH
+#!/bin/sh
+for a in "\$@"; do [ "\$a" = -Z1 ] && exit 2; done
+exec "$real_unzip" "\$@"
+SH
+  cat > "$fake/ln" <<SH
+#!/bin/sh
+for a in "\$@"; do [ "\$a" = -T ] && exit 2; done
+exec "$real_ln" "\$@"
+SH
+  chmod +x "$fake/unzip" "$fake/ln" || exit 1
+  PATH="$fake:$PATH" make_zip && [ -f "$parent/report.zip" ] && [ ! -e "$OUT" ]
+) || die "make_zip не сработал в режиме BusyBox (без unzip -Z1 и ln -T)."
 (
   render_image() { cp "$scratch/same.png" "$2"; }
   ! check_renderer

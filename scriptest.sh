@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.5.0"
+VERSION="0.5.1"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -104,6 +104,8 @@ OUT=""                 # рабочая папка (задаётся позже)
 OUT_CREATED=0
 RENDER_BIN=""
 RENDER_DIR=""
+ACTIVE_LOG=""
+ZIP_TMP_DIR=""
 declare -a REPORT_LOGS=() REPORT_IMAGES=()
 
 # ----------------------------------------------------------------------------
@@ -215,7 +217,7 @@ setup_privileges() {
   elif command -v sudo >/dev/null 2>&1; then
     SUDO="sudo"
   else
-    warn "Запущено не от root, и sudo не найден. Часть тестов может не работать (YABS требует root)."
+    warn "Запущено не от root, и sudo не найден. Установка пакетов и настройка BBR/IPv6 будут недоступны."
   fi
 }
 
@@ -380,6 +382,7 @@ disable_ipv6() {
   IFS=' ' read -r peer _ address _ <<< "${SSH_CONNECTION:-${SSH_CLIENT:-}}"
   if [[ -z "$peer" ]]; then
     ssh_who="$(who -m 2>/dev/null || true)"
+    [ -n "$ssh_who" ] || ssh_who="$(who -m <&1 2>/dev/null || true)"
   fi
   if [[ "$peer" == *:* || "$address" == *:* || "$ssh_who" == *\(*:*:*\)* ]]; then
     warn "Нельзя отключить IPv6 из обнаруженной IPv6 SSH-сессии."
@@ -417,6 +420,15 @@ detect_pkg() {
 
 PKG_ERR=""
 
+pkg_kill() {
+  local sig="$1" p="$2" child=""
+  if [ -n "$SUDO" ]; then
+    child="$(ps -eo pid=,ppid= 2>/dev/null | awk -v p="$p" '$2 == p { print $1; exit }')"
+    [ -n "$child" ] && $SUDO kill "-$sig" "$child" 2>/dev/null || true
+  fi
+  kill "-$sig" "$p" 2>/dev/null || true
+}
+
 pkg_run() {
   local label="$1" limit="$2"; shift 2
   local log rc=0 pid start=$SECONDS elapsed i=0 frames n tty=0 cols
@@ -434,7 +446,7 @@ pkg_run() {
     if timeout_has_fg; then tcmd+=(--foreground); fi
     cmd=("${tcmd[@]}" "$limit" "${cmd[@]}")
   fi
-  # Ставим sudo снаружи timeout, чтобы при таймауте/Ctrl+C не упереться в EPERM.
+  # Ставим sudo снаружи timeout, чтобы timeout от root мог убить apt/dnf.
   if [ -n "$SUDO" ]; then
     cmd=("$SUDO" "${cmd[@]}")
   fi
@@ -448,14 +460,20 @@ pkg_run() {
   [ -n "$cols" ] || cols="$(tput cols 2>/dev/null || printf 80)"
   case "$cols" in ''|*[!0-9]*) cols=80 ;; esac
   if (( cols > 24 )); then label="${label:0:$((cols - 16))}"; else label=""; fi
-  "${cmd[@]}" </dev/null >"$log" 2>&1 &
+  # Запускаем в подоболочке без exec, чтобы $pid принадлежал текущему пользователю:
+  # kill -0 на setuid-sudo от не-root падает с EPERM (в т.ч. при hidepid=2).
+  (
+    sub_rc=0
+    "${cmd[@]}" </dev/null >"$log" 2>&1 || sub_rc=$?
+    exit "$sub_rc"
+  ) &
   pid=$!
-  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -f -- "$log"; [ -t 1 ] && printf "\r\033[2K"; exit 130' INT TERM
+  trap 'pkg_kill TERM "$pid"; sleep 0.2; pkg_kill KILL "$pid"; rm -f -- "$log"; [ -t 1 ] && printf "\r\033[2K"; exit 130' INT TERM
   {
     while :; do
       kill -0 "$pid" 2>/dev/null || done=1
       if (( ! done && SECONDS - start > limit + 15 )); then
-        kill -KILL "$pid" 2>/dev/null || true
+        pkg_kill KILL "$pid"
       fi
       batch=""
       while IFS= read -r line; do
@@ -557,7 +575,14 @@ install_deps() {
       pkg_run "Обновляю индекс apt" 120 apt-get update -y ||
         warn "Не удалось обновить индекс apt${PKG_ERR:+: $PKG_ERR}." ;;
     dnf|yum) ;;
-    pacman) install=(pacman -Sy --noconfirm --needed) ;;
+    pacman)
+      # Избегаем частичного обновления (-Sy без -u), если локальная база уже есть.
+      if compgen -G '/var/lib/pacman/sync/*.db' >/dev/null 2>&1; then
+        install=(pacman -S --noconfirm --needed)
+      else
+        install=(pacman -Sy --noconfirm --needed)
+      fi
+      ;;
     zypper) install=(zypper --non-interactive install) ;;
     apk) install=(apk add --no-cache) ;;
   esac
@@ -602,6 +627,14 @@ cleanup_renderer() {
   RENDER_BIN=""
 }
 
+cleanup_all() {
+  [ -z "${ACTIVE_LOG:-}" ] || rm -f -- "$ACTIVE_LOG"
+  [ -z "${ZIP_TMP_DIR:-}" ] || rm -rf -- "$ZIP_TMP_DIR"
+  ACTIVE_LOG=""
+  ZIP_TMP_DIR=""
+  cleanup_renderer
+}
+
 ensure_renderer() {
   (( MAKE_PNG )) || return 0
   if [ -n "$RENDER_BIN" ] && [ -x "$RENDER_BIN" ]; then
@@ -622,14 +655,14 @@ ensure_renderer() {
   case "$os/$arch" in
     Linux/x86_64)
       asset=scriptest-render-linux-amd64
-      hash=fe80418a2a1d71e18cfa90ea66c884be8be25aa9e225fffc1ee2557b6cf73799 ;;
+      hash=807f52976e0a2aaf9f979cc519bde970797155d44b3a8c43a3b4411d78a879af ;;
     Linux/aarch64|Linux/arm64)
       asset=scriptest-render-linux-arm64
-      hash=87baba70da7eaa395809457c4492a90ba294bd7eb669646aa918b229c5462dd3 ;;
+      hash=2aac51b4ddea590643b06ccc7e5e7540218eb3619add317d293aab780e4950cb ;;
     *) warn "Нет рендерера для $os/$arch. Оставлю текстовые логи."; return 1 ;;
   esac
   RENDER_DIR="$(mktemp -d)" || return 1
-  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v7/$asset"
+  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v8/$asset"
   info "Готовлю рендерер ($os/$arch)..."
   if ! curl -fsSL --retry 1 --max-time 120 "$url" -o "$RENDER_DIR/render"; then
     cleanup_renderer
@@ -737,22 +770,27 @@ sanitize_stream() {
     esc = sprintf("%c", 27); cr = sprintf("%c", 13); bs = sprintf("%c", 8)
     nb = 0; cur = ""
   }
-  # Текст в текущую строку; backspace удаляет предыдущий символ (с учётом UTF-8).
-  function put(s,   p, pre, i, b) {
+  # Удаляет один видимый UTF-8 символ в конце строки, сохраняя хвостовые SGR-коды.
+  function drop_char(s,   tail, i, b) {
+    tail = ""
+    while (match(s, /\033\[[0-9;]*m$/)) {
+      tail = substr(s, RSTART) tail
+      s = substr(s, 1, RSTART - 1)
+    }
+    i = length(s)
+    while (i > 0) { b = substr(s, i, 1); if (b < "\200" || b > "\277") break; i-- }
+    if (i > 0) i--
+    return substr(s, 1, i) tail
+  }
+  # Текст в текущую строку; backspace удаляет предыдущий символ (с учётом UTF-8 и SGR).
+  function put(s,   p) {
     # CR возвращает курсор в начало строки: остаётся только последний кадр.
     while ((p = index(s, cr)) > 0) { cur = ""; s = substr(s, p + 1) }
     while ((p = index(s, bs)) > 0) {
       if (p > 1) {
-        pre = substr(s, 1, p - 1)
-        i = length(pre)
-        while (i > 0) { b = substr(pre, i, 1); if (b < "\200" || b > "\277") break; i-- }
-        if (i > 0) i--
-        s = substr(pre, 1, i) substr(s, p + 1)
+        s = drop_char(substr(s, 1, p - 1)) substr(s, p + 1)
       } else {
-        i = length(cur)
-        while (i > 0) { b = substr(cur, i, 1); if (b < "\200" || b > "\277") break; i-- }
-        if (i > 0) i--
-        cur = substr(cur, 1, i)
+        cur = drop_char(cur)
         s = substr(s, 2)
       }
     }
@@ -880,7 +918,7 @@ run_job() {
     fi
     if stdbuf_ok; then timeout_cmd+=(stdbuf -oL -eL); fi
     : > "$work/raw" || exit 125
-    TMPDIR="$work/run" "${timeout_cmd[@]}" bash -o pipefail -c "$cmd" </dev/null > "$work/raw" 2>&1 &
+    TMPDIR="$work/run" ${timeout_cmd[@]+"${timeout_cmd[@]}"} bash -o pipefail -c "$cmd" </dev/null > "$work/raw" 2>&1 &
     runner=$!
     set +m
     show_live "$runner" "$label" "$tmo" < "$work/raw"
@@ -921,6 +959,7 @@ run_test() {
   local id="$1" title="$2" tmo="$3" cmd="$4"
   local log="$OUT/$id.txt" start duration status rc
 
+  ACTIVE_LOG="$log"
   : > "$log" || die "Не удалось подготовить $log"
   info ">> $title (лимит $(format_duration "$tmo"))"
   start=$SECONDS
@@ -930,7 +969,8 @@ run_test() {
   fi
   run_job "$id" "$label" "$tmo" "$cmd" "$log"
   rc=$?
-  if (( rc == 130 )); then rm -f -- "$log"; exit 130; fi
+  if (( rc == 130 )); then rm -f -- "$log"; ACTIVE_LOG=""; exit 130; fi
+  ACTIVE_LOG=""
   if (( rc == 125 )); then die "Не удалось запустить тест или сохранить вывод в $log"; fi
   local elapsed=$((SECONDS - start))
   TESTS_ELAPSED=$((TESTS_ELAPSED + elapsed))
@@ -963,6 +1003,7 @@ run_ipcheck() {
       break
     fi
     log="$OUT/ipcheck-$fam.txt"
+    ACTIVE_LOG="$log"
     : > "$log" || die "Не удалось подготовить $log"
     label="${title%% — *} — $name"
     if [ "${TEST_TOTAL:-0}" -gt 0 ]; then
@@ -973,7 +1014,8 @@ run_ipcheck() {
     run_job "ipcheck-$fam" "$label" "$rem" \
       "curl -fsSL --connect-timeout 15 --max-time 60 https://ip.check.place > ipcheck.sh || exit 1; bash ipcheck.sh -p -l en $flag 2>/dev/null" "$log"
     rc=$?
-    if (( rc == 130 )); then rm -f -- "$log"; exit 130; fi
+    if (( rc == 130 )); then rm -f -- "$log"; ACTIVE_LOG=""; exit 130; fi
+    ACTIVE_LOG=""
     if (( rc == 125 )); then die "Не удалось запустить тест или сохранить вывод в $log"; fi
     part_elapsed=$((SECONDS - part_start))
     pdur="$(format_duration "$part_elapsed")"
@@ -1093,6 +1135,7 @@ write_geocheck_parts() {
 run_geocheck() {
   local title="$1" tmo="$2" cmd="$3"
   local full="$OUT/.geocheck-full.txt" start duration status rc elapsed label log
+  ACTIVE_LOG="$full"
   : > "$full" || die "Не удалось подготовить $full"
   info ">> $title (лимит $(format_duration "$tmo"))"
   start=$SECONDS
@@ -1102,14 +1145,15 @@ run_geocheck() {
   fi
   run_job geocheck "$label" "$tmo" "$cmd" "$full"
   rc=$?
-  if (( rc == 130 )); then rm -f -- "$full"; exit 130; fi
-  if (( rc == 125 )); then rm -f -- "$full"; die "Не удалось запустить тест или сохранить вывод в $full"; fi
+  if (( rc == 130 )); then rm -f -- "$full"; ACTIVE_LOG=""; exit 130; fi
+  if (( rc == 125 )); then rm -f -- "$full"; ACTIVE_LOG=""; die "Не удалось запустить тест или сохранить вывод в $full"; fi
   elapsed=$((SECONDS - start))
   TESTS_ELAPSED=$((TESTS_ELAPSED + elapsed))
   duration="$(format_duration "$elapsed")"
   status="$(status_from_rc "$rc" "$full")"
   announce_result geocheck "$rc" "$status" "$duration"
   write_geocheck_parts "$full" "$status" "$duration"
+  ACTIVE_LOG=""
   for log in ${GEOCHECK_LOGS[@]+"${GEOCHECK_LOGS[@]}"}; do
     [[ " ${REPORT_LOGS[*]:-} " == *" $log "* ]] || REPORT_LOGS+=("$log")
   done
@@ -1441,7 +1485,7 @@ bench_quality() {
         for _ in 1 2 3 4 5 6; do
           tried=$((tried + 1))
           tc="$(curl -sS -o /dev/null --connect-timeout 2 --max-time 2 -w '%{time_namelookup} %{time_connect}' "https://$host/" 2>/dev/null || true)"
-          if awk 'NF==2 && $2+0 > $1+0 {exit 0} {exit 1}' <<< "$tc"; then
+          if awk 'NF==2 && $2+0 > 0 && $2+0 >= $1+0 {exit 0} {exit 1}' <<< "$tc"; then
             tlog+="$tc"$'\n'; fails=0
           else
             fails=$((fails + 1))
@@ -1449,7 +1493,7 @@ bench_quality() {
           fi
         done
         parsed="$(awk -v tried="$tried" '
-          NF==2 && $2+0 > $1+0 {
+          NF==2 && $2+0 > 0 && $2+0 >= $1+0 {
             t=($2-$1)*1000
             if (n) jitter += (t>last ? t-last : last-t)
             if (!n || t<mn) mn=t
@@ -1597,17 +1641,22 @@ bench_quality() {
         read -r t0 _ < /proc/uptime
         local -a up_pids=()
         for s in 1 2 3 4; do
-          curl -sS -o /dev/null --connect-timeout 2 --max-time 3.5 -X POST --data-binary "@$dir/up.bin" \
-            -w '%{http_code} %{size_upload} %{time_appconnect} %{time_connect}\n' \
-            "$ul" > "$dir/ul-$s" 2>/dev/null &
+          {
+            curl_rc=0
+            out_u="$(curl -sS -o /dev/null --connect-timeout 2 --max-time 3.5 -X POST --data-binary "@$dir/up.bin" \
+              -w '%{http_code} %{size_upload} %{time_appconnect} %{time_connect}' \
+              "$ul" 2>/dev/null)" || curl_rc=$?
+            printf '%s %d\n' "$out_u" "$curl_rc" > "$dir/ul-$s"
+          } &
           up_pids+=($!)
         done
         wait "${up_pids[@]}" 2>/dev/null || true
         read -r t1 _ < /proc/uptime
         res="$(cat "$dir"/ul-1 "$dir"/ul-2 "$dir"/ul-3 "$dir"/ul-4 2>/dev/null | awk -v t0="$t0" -v t1="$t1" '
           {
-            code=$1+0; bytes=$2+0; conn=($3+0 > 0 ? $3+0 : $4+0)
-            if (code>=200 && code<300 && bytes>0) {
+            code=$1+0; bytes=$2+0; conn=($3+0 > 0 ? $3+0 : $4+0); crc=$5+0
+            # Принимаем завершённый 2xx и активную передачу, оборванную по --max-time (код 28).
+            if (bytes>0 && ((crc==0 && code>=200 && code<300) || (crc==28 && code==0 && conn>0))) {
               tot += bytes
               if (conn>0 && (!minc || conn<minc)) minc=conn
             }
@@ -1904,11 +1953,11 @@ run_test_by_id() {
     # ipregion включает цвета только если stdout — терминал. В логе его нет,
     # поэтому убираем проверку -t 1 прямо в скачиваемом скрипте (NO_COLOR работает).
     ipregion)
-      run_test "$id" "$title" "$tmo" "wget -q -T 15 -O- https://github.com/vernette/ipregion/raw/master/ipregion.sh > ipregion.sh && sed 's/-t 1 \&\& //' ipregion.sh | bash -s --"
+      run_test "$id" "$title" "$tmo" "curl -fsSL --connect-timeout 15 --max-time 60 https://github.com/vernette/ipregion/raw/master/ipregion.sh > ipregion.sh && sed 's/-t 1 \&\& //' ipregion.sh | bash -s --"
       grep -qF $'\033[' "$OUT/$id.txt" ||
         warn "В логе ipregion нет ANSI-цветов — замена '-t 1' могла перестать работать."
       ;;
-    dpi)         run_test "$id" "$title" "$tmo" "wget -q -T 15 -O- https://github.com/vernette/censorcheck/raw/master/censorcheck.sh > dpi.sh && bash dpi.sh --mode dpi" ;;
+    dpi)         run_test "$id" "$title" "$tmo" "curl -fsSL --connect-timeout 15 --max-time 60 https://github.com/vernette/censorcheck/raw/master/censorcheck.sh > dpi.sh && bash dpi.sh --mode dpi" ;;
     insta)       run_test "$id" "$title" "$tmo" "curl -fsSL --connect-timeout 15 --max-time 60 https://bench.openode.xyz/checker_inst.sh > insta.sh && bash insta.sh" ;;
     speed-ru|speed-world)
       # bench.tlab.pw и speed.tlab.pw ищут Docker/LXC через grep по /proc/1/*
@@ -1916,11 +1965,11 @@ run_test_by_id() {
       # и вызывают clear без проверки TERM.
       local tlab_sed='s#(grep -qa (docker|lxc) /proc/1/cgroup|grep -qa container=lxc /proc/1/environ)(;|$)#\1 2>/dev/null\3#g'
       if [[ "$id" == speed-ru ]]; then
-        run_test "$id" "$title" "$tmo" "wget -q -T 15 -O- https://bench.tlab.pw > speed.sh && sed -E '$tlab_sed' speed.sh > speed.patched && TERM=xterm bash speed.patched"
+        run_test "$id" "$title" "$tmo" "curl -fsSL --connect-timeout 15 --max-time 60 https://bench.tlab.pw > speed.sh && sed -E '$tlab_sed' speed.sh > speed.patched && TERM=xterm bash speed.patched"
       else
         run_speed "$id" "$title" "$tmo" \
-          "wget -q -T 15 -O- https://bench.sh > speed.sh && TERM=xterm bash speed.sh" \
-          "wget -q -T 15 -O- https://speed.tlab.pw > speed.sh && sed -E '$tlab_sed' speed.sh > speed.patched && TERM=xterm bash speed.patched"
+          "curl -fsSL --connect-timeout 15 --max-time 60 https://bench.sh > speed.sh && TERM=xterm bash speed.sh" \
+          "curl -fsSL --connect-timeout 15 --max-time 60 https://speed.tlab.pw > speed.sh && sed -E '$tlab_sed' speed.sh > speed.patched && TERM=xterm bash speed.patched"
       fi
       ;;
     yabs)
@@ -1941,7 +1990,7 @@ run_test_by_id() {
     steal)       run_test "$id" "$title" "$tmo" "THEME='$THEME'; $(declare -f bench_steal); bench_steal" ;;
     ram)         run_test "$id" "$title" "$tmo" "THEME='$THEME'; $(declare -f bench_ram); bench_ram" ;;
     net-quality) run_test "$id" "$title" "$tmo" "THEME='$THEME'; $(declare -f bench_quality); bench_quality" ;;
-    rkn)         run_test "$id" "$title" "$tmo" "wget -q -T 15 -O- https://censorcheck.tlab.pw > censorcheck.sh && TERM=xterm bash censorcheck.sh" ;;
+    rkn)         run_test "$id" "$title" "$tmo" "curl -fsSL --connect-timeout 15 --max-time 60 https://censorcheck.tlab.pw > censorcheck.sh && TERM=xterm bash censorcheck.sh" ;;
     *) warn "Неизвестный тест: $id" ;;
   esac
 }
@@ -2583,10 +2632,11 @@ make_zip() {
   # Собираем временный архив в $dir (та же ФС, без EXDEV при --workdir на другом диске).
   tmp_dir="$(mktemp -d "$dir/.scriptest-zip-XXXXXX" 2>/dev/null || mktemp -d "$OUT/.scriptest-zip-XXXXXX")" ||
     { warn "Не удалось создать временную папку для ZIP. Отчёт остался в $OUT."; return 1; }
+  ZIP_TMP_DIR="$tmp_dir"
   archive="$tmp_dir/images.zip"
   # Сначала проверяем ZIP, затем публикуем без перезаписи даже при параллельных запусках.
   if ! ( cd -- "$OUT" && zip -q -T "$archive" "${REPORT_IMAGES[@]}" ); then
-    rm -rf -- "$tmp_dir"
+    rm -rf -- "$tmp_dir"; ZIP_TMP_DIR=""
     warn "Не удалось собрать и проверить ZIP. Отчёт остался в $OUT."
     return 1
   fi
@@ -2594,7 +2644,7 @@ make_zip() {
     entries="$(unzip -l "$archive" 2>/dev/null | awk 'NR>3 { if (/^[[:space:]]*---/) exit; if ($1 ~ /^[0-9]+$/ && NF >= 4) print $NF }')"
   fi
   if [[ "$entries" != "$(printf '%s\n' "${REPORT_IMAGES[@]}")" ]]; then
-    rm -rf -- "$tmp_dir"
+    rm -rf -- "$tmp_dir"; ZIP_TMP_DIR=""
     warn "Не удалось собрать и проверить ZIP. Отчёт остался в $OUT."
     return 1
   fi
@@ -2603,22 +2653,23 @@ make_zip() {
     if (( ln_t )); then
       ln -T "$archive" "$dir/$name" 2>/dev/null && break
       if [[ ! -e "$dir/$name" && ! -L "$dir/$name" ]]; then
-        rm -rf -- "$tmp_dir"; warn "Не удалось сохранить $dir/$name. Отчёт остался в $OUT."; return 1
+        rm -rf -- "$tmp_dir"; ZIP_TMP_DIR=""; warn "Не удалось сохранить $dir/$name. Отчёт остался в $OUT."; return 1
       fi
     else
       if [[ ! -e "$dir/$name" && ! -L "$dir/$name" ]]; then
         ln "$archive" "$dir/$name" 2>/dev/null && break
         if [[ ! -e "$dir/$name" && ! -L "$dir/$name" ]]; then
-          rm -rf -- "$tmp_dir"; warn "Не удалось сохранить $dir/$name. Отчёт остался в $OUT."; return 1
+          rm -rf -- "$tmp_dir"; ZIP_TMP_DIR=""; warn "Не удалось сохранить $dir/$name. Отчёт остался в $OUT."; return 1
         fi
       fi
     fi
     n=$((n+1)); name="report-$n.zip"
   done
   if [[ ! -f "$dir/$name" || -L "$dir/$name" || ! "$archive" -ef "$dir/$name" ]]; then
-    rm -rf -- "$tmp_dir"; return 1
+    rm -rf -- "$tmp_dir"; ZIP_TMP_DIR=""; return 1
   fi
   rm -rf -- "$tmp_dir" || return 1
+  ZIP_TMP_DIR=""
   archive="$dir/$name"
   LAST_ARCHIVE="$archive"
   ok "Архив: $archive"
@@ -2852,16 +2903,19 @@ main() {
   local bbr_offered=0
   choose_tests
   detect_pkg
-  # Прогреваем кэши в родительской оболочке, чтобы подоболочки не перепроверяли их каждый раз.
-  timeout_has_k || true; timeout_has_fg || true; stdbuf_ok || true
-  trap cleanup_renderer EXIT
-  trap 'cleanup_renderer; exit 130' INT
-  trap 'cleanup_renderer; exit 143' TERM
+  trap cleanup_all EXIT
+  trap 'cleanup_all; exit 130' INT
+  trap 'cleanup_all; exit 143' TERM
 
   while true; do
     local dep_rc=0
     (umask 022; install_deps) || dep_rc=$?
     (( dep_rc == 130 )) && exit 130
+    # Прогреваем кэши после install_deps, чтобы свежеустановленный coreutils сразу подхватился.
+    [[ "$T_K" == 1 ]] || T_K=""
+    [[ "$T_FG" == 1 ]] || T_FG=""
+    [[ "$STDBUF_OK" == 1 ]] || STDBUF_OK=""
+    timeout_has_k || true; timeout_has_fg || true; stdbuf_ok || true
     umask 077
     if (( ASK_BBR && ! bbr_offered )); then
       offer_bbr
