@@ -52,13 +52,18 @@ bash scriptest.sh --banner | grep -qF "scriptest v$VERSION" || die "Нет ба�
   [[ "$out" == *'Некорректный номер: 99'* ]]
 ) || die "Ошибка неверного номера в меню не отображается после перерисовки."
 (
-  # Битый UTF-8 байт (0xD0 после Backspace без stty iutf8), U+FFFD, сырой DEL и стрелки.
+  # Битый UTF-8 байт (0xD0 после Backspace без stty iutf8), U+FFFD, сырой DEL/BS и стрелки CSI/SS3.
   choose_tests <<< $'12\xd0' >/dev/null
   [[ "${SELECTED[*]}" == net-quality ]] || exit 1
   choose_tests <<< $'12\xef\xbf\xbd' >/dev/null
   [[ "${SELECTED[*]}" == net-quality ]] || exit 1
   choose_tests <<< $'123\x7f\033[D' >/dev/null
-  [[ "${SELECTED[*]}" == net-quality ]]
+  [[ "${SELECTED[*]}" == net-quality ]] || exit 1
+  choose_tests <<< $'12\xd0,1\033OD' >/dev/null
+  [[ "${SELECTED[*]}" == 'net-quality sysbench' ]] || exit 1
+  [[ "$(clean_input $'да\x7f')" == 'д' ]] || exit 1
+  out="$(choose_tests <<< $'12ф\n1' 2>&1)"
+  [[ "$out" == *'Некорректный номер: 12ф'* ]]
 ) || die "Меню не очистило битый UTF-8 / Backspace / стрелки во вводе."
 
 scratch="$(mktemp -d)" || exit 1

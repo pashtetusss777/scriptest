@@ -2827,53 +2827,73 @@ BANNER
 }
 
 clean_input() {
-  LC_ALL=C awk '
-    BEGIN { bs = sprintf("%c", 8); del = sprintf("%c", 127) }
-    {
-      s = $0
-      gsub(/\r/, "", s)
-      gsub(/\033\[[0-9;]*[A-Za-z~]/, "", s)
-      # Убираем битые байты UTF-8 (например 0xD0 после Backspace без stty iutf8), U+FFFD и сырые BS/DEL.
-      out = ""; L = length(s); i = 1
-      while (i <= L) {
-        c = substr(s, i, 1)
-        if (c == bs || c == del) {
-          j = length(out)
-          while (j > 0) { b = substr(out, j, 1); if (b < "\200" || b > "\277") break; j-- }
-          if (j > 0) j--
-          out = substr(out, 1, j)
+  local s="$1" oct
+  [ -z "$s" ] && return 0
+  command -v od >/dev/null 2>&1 || { printf '%s' "$s"; return 0; }
+  oct="$(printf '%s' "$s" | od -v -A n -t u1 | LC_ALL=C awk '
+    { for (k = 1; k <= NF; k++) B[++N] = $k + 0 }
+    END {
+      # Работаем с числами 0..255 вместо сырых байтов в awk (одинаково на mawk/gawk и x86_64/arm64).
+      n = 0; i = 1
+      while (i <= N) {
+        b = B[i]
+        if (b == 13) { i++; continue }
+        # CSI-последовательности (стрелки, Delete, Home/End): ESC [ ... [A-Za-z~]
+        if (b == 27 && i + 1 <= N && B[i + 1] == 91) {
+          j = i + 2
+          while (j <= N && ((B[j] >= 48 && B[j] <= 57) || B[j] == 59 || B[j] == 63)) j++
+          if (j <= N && ((B[j] >= 65 && B[j] <= 90) || (B[j] >= 97 && B[j] <= 122) || B[j] == 126)) {
+            i = j + 1; continue
+          }
+        }
+        # SS3-последовательности (стрелки в application mode): ESC O [A-Za-z]
+        if (b == 27 && i + 1 <= N && B[i + 1] == 79 && i + 2 <= N &&
+            ((B[i + 2] >= 65 && B[i + 2] <= 90) || (B[i + 2] >= 97 && B[i + 2] <= 122))) {
+          i += 3; continue
+        }
+        # Сырые BS (0x08) / DEL (0x7F): стираем предыдущий UTF-8 символ целиком.
+        if (b == 8 || b == 127) {
+          while (n > 0 && O[n] >= 128 && O[n] <= 191) n--
+          if (n > 0) n--
           i++; continue
         }
-        if (c < "\040") { i++; continue }
-        if (c < "\200") { out = out c; i++; continue }
-        if (c >= "\302" && c <= "\337" && i + 1 <= L) {
-          c2 = substr(s, i + 1, 1)
-          if (c2 >= "\200" && c2 <= "\277") { out = out c c2; i += 2; continue }
+        if (b < 32 && b != 9) { i++; continue }
+        if (b < 128) { O[++n] = b; i++; continue }
+        # Валидный 2/3/4-байтовый UTF-8 (без U+FFFD и битых обрывков вроде 0xD0).
+        if (b >= 194 && b <= 223 && i + 1 <= N && B[i + 1] >= 128 && B[i + 1] <= 191) {
+          O[++n] = b; O[++n] = B[i + 1]; i += 2; continue
         }
-        if (c >= "\340" && c <= "\357" && i + 2 <= L) {
-          c2 = substr(s, i + 1, 1); c3 = substr(s, i + 2, 1)
-          if (c2 >= "\200" && c2 <= "\277" && c3 >= "\200" && c3 <= "\277") {
-            if (!(c == "\357" && c2 == "\277" && c3 == "\275")) out = out c c2 c3
-            i += 3; continue
+        if (b >= 224 && b <= 239 && i + 2 <= N &&
+            B[i + 1] >= 128 && B[i + 1] <= 191 && B[i + 2] >= 128 && B[i + 2] <= 191 &&
+            !(b == 224 && B[i + 1] < 160) && !(b == 237 && B[i + 1] > 159)) {
+          if (!(b == 239 && B[i + 1] == 191 && B[i + 2] == 189)) {
+            O[++n] = b; O[++n] = B[i + 1]; O[++n] = B[i + 2]
           }
+          i += 3; continue
         }
-        if (c >= "\360" && c <= "\364" && i + 3 <= L) {
-          c2 = substr(s, i + 1, 1); c3 = substr(s, i + 2, 1); c4 = substr(s, i + 3, 1)
-          if (c2 >= "\200" && c2 <= "\277" && c3 >= "\200" && c3 <= "\277" && c4 >= "\200" && c4 <= "\277") {
-            out = out c c2 c3 c4; i += 4; continue
-          }
+        if (b >= 240 && b <= 244 && i + 3 <= N &&
+            B[i + 1] >= 128 && B[i + 1] <= 191 && B[i + 2] >= 128 && B[i + 2] <= 191 &&
+            B[i + 3] >= 128 && B[i + 3] <= 191 &&
+            !(b == 240 && B[i + 1] < 144) && !(b == 244 && B[i + 1] > 143)) {
+          O[++n] = b; O[++n] = B[i + 1]; O[++n] = B[i + 2]; O[++n] = B[i + 3]
+          i += 4; continue
         }
         i++
       }
-      sub(/^[ \t]+/, "", out); sub(/[ \t]+$/, "", out)
-      printf "%s", out
-    }' <<< "$1"
+      lo = 1; hi = n
+      while (lo <= hi && (O[lo] == 32 || O[lo] == 9)) lo++
+      while (hi >= lo && (O[hi] == 32 || O[hi] == 9)) hi--
+      for (k = lo; k <= hi; k++) printf "\\0%03o", O[k]
+    }')"
+  if [ -n "$oct" ]; then
+    printf '%b' "$oct"
+  fi
 }
 
 confirm() {
   local answer
   printf '%s [y/N]: ' "$1"
-  read -r answer || return 1
+  IFS= LC_ALL=C read -r answer || return 1
   answer="$(clean_input "$answer")"
   case "$answer" in y|Y|yes|Yes|д|Д|да|Да) return 0 ;; *) return 1 ;; esac
 }
@@ -2907,7 +2927,7 @@ utilities_menu() {
     fi
     printf '  2) Отключить IPv6 (сейчас: %s)\n' "$ipv6"
     printf '  0) Назад\n\n  ▸ Выбор: '
-    read -r choice || return
+    IFS= LC_ALL=C read -r choice || return
     choice="$(clean_input "$choice")"
     case "$choice" in
       1)
@@ -2922,7 +2942,7 @@ utilities_menu() {
       *) continue ;;
     esac
     printf '\n  Enter — продолжить: '
-    read -r _ || return
+    IFS= LC_ALL=C read -r _ || return
   done
 }
 
@@ -2975,7 +2995,7 @@ menu() {
     fi
     printf '  %b▸%b Номера через запятую или пункт меню: ' "${C_INFO}" "${C_RESET}"
     local choice
-    read -r choice || return 1
+    IFS= LC_ALL=C read -r choice || return 1
     choice="$(clean_input "$choice")"
     case "$choice" in
       q|Q) clear_screen; info "Выход."; exit 0 ;;
@@ -3135,7 +3155,7 @@ main() {
       printf '\n  %s\n' "$last_report"
       printf '\n  %bEnter%b — перейти в главное меню · %bCtrl+C%b — выйти из скрипта: ' \
         "${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
-      read -r _ || exit 0
+      IFS= LC_ALL=C read -r _ || exit 0
     fi
     choose_tests
     OUT="$workdir"
