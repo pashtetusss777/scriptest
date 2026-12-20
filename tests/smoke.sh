@@ -537,7 +537,7 @@ LOG
   write_verdict | grep -qF 'Недостаточно данных'
 ) || die "Оценки по YABS, IPQuality или недоступным данным неверны."
 (
-  # Проверяем dnf_install: ретрай по IPv4 и вывод причины ошибки при сбое.
+  # Проверяем dnf_install: живой вывод лога, ретрай по IPv4 и причина ошибки при сбое.
   PKG=dnf; SUDO=""
   fake="$scratch/fakednf"
   mkdir -p "$fake" || exit 1
@@ -545,22 +545,24 @@ LOG
 #!/bin/sh
 printf '%s\n' "$*" >> "$SMOKE_DIR/dnf-calls"
 case " $* " in
-  *" --setopt=ip_resolve=4 "*) exit 0 ;;
+  *" --setopt=ip_resolve=4 "*) printf 'Installed: zip\n'; exit 0 ;;
   *) printf 'Error: Failed to download metadata\n' >&2; exit 1 ;;
 esac
 SH
   chmod +x "$fake/dnf" || exit 1
-  PATH="$fake:$PATH" dnf_install "test zip" zip || exit 1
-  grep -qF -- '--setopt=timeout=15' "$scratch/dnf-calls" &&
+  out="$(PATH="$fake:$PATH" dnf_install "test zip" zip)" || exit 1
+  [[ "$out" == *'Failed to download metadata'* && "$out" == *'Installed: zip'* ]] &&
+    grep -qF -- '--setopt=timeout=15' "$scratch/dnf-calls" &&
     grep -qF -- '--setopt=ip_resolve=4' "$scratch/dnf-calls" || exit 1
   cat > "$fake/dnf" <<'SH'
 #!/bin/sh
 printf 'Error: No match for argument: zip\n' >&2
 exit 1
 SH
-  ! PATH="$fake:$PATH" dnf_install "test zip" zip &&
+  ! PATH="$fake:$PATH" dnf_install "test zip" zip > "$scratch/dnf-fail.out" &&
+    grep -qF 'No match for argument: zip' "$scratch/dnf-fail.out" &&
     [[ "$PKG_ERR" == *'No match for argument: zip'* ]]
-) || die "dnf_install не повторил по IPv4 или потерял сообщение об ошибке."
+) || die "dnf_install не вывел лог, не повторил по IPv4 или потерял ошибку."
 if [[ -n "${GITHUB_ACTIONS:-}" && -z "${SCRIPTEST_RENDER:-}" && -z "$RENDER_DIR" ]]; then
   die "CI не скачал рендерер."
 fi

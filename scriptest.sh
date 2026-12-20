@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.4.6"
+VERSION="0.4.7"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -408,12 +408,19 @@ PKG_ERR=""
 pkg_run() {
   local label="$1" limit="$2"; shift 2
   local log rc=0 pid start=$SECONDS elapsed i=0 frames n tty=0
+  local line pending="" batch done=0
   local -a cmd=("$@")
   PKG_ERR=""
   log="$(mktemp)" || return 1
+  : > "$log" || { rm -f -- "$log"; return 1; }
+  if [ -z "$SUDO" ] && stdbuf_ok; then
+    cmd=(stdbuf -oL -eL "${cmd[@]}")
+  fi
   if command -v timeout >/dev/null 2>&1; then
-    if timeout_has_k; then cmd=(timeout -k 10 "$limit" "${cmd[@]}")
-    else cmd=(timeout "$limit" "${cmd[@]}"); fi
+    local -a tcmd=(timeout)
+    if timeout_has_k; then tcmd+=(-k 10); fi
+    if timeout_has_fg; then tcmd+=(--foreground); fi
+    cmd=("${tcmd[@]}" "$limit" "${cmd[@]}")
   fi
   [ -t 1 ] && tty=1
   case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
@@ -424,21 +431,37 @@ pkg_run() {
   "${cmd[@]}" </dev/null >"$log" 2>&1 &
   pid=$!
   trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -f -- "$log"; [ -t 1 ] && printf "\r\033[2K"; exit 130' INT TERM
-  while kill -0 "$pid" 2>/dev/null; do
-    if (( tty )); then
-      elapsed=$((SECONDS - start))
-      printf '\r\033[2K  %b%s%b %s  %b%02d:%02d%b' \
-        "${C_WHITE}${C_BOLD}" "${frames:i%n:1}" "${C_RESET}" \
-        "$label" "${C_DIM}" "$((elapsed / 60))" "$((elapsed % 60))" "${C_RESET}"
-      i=$((i + 1))
-    fi
-    sleep 0.2
-  done
+  {
+    while :; do
+      kill -0 "$pid" 2>/dev/null || done=1
+      batch=""
+      while IFS= read -r line; do
+        batch+="$pending$line"$'\n'
+        pending=""
+      done
+      pending+="$line"
+      if (( done )); then batch+="$pending"; fi
+      if (( tty )); then printf '\r\033[2K'; fi
+      if [[ -n "$batch" ]]; then
+        printf '%s' "$batch" | sanitize_stream
+        if (( tty )); then printf '%s' "$C_RESET"; fi
+      fi
+      (( done )) && break
+      if (( tty )); then
+        elapsed=$((SECONDS - start))
+        printf '  %b%s%b %s  %b%02d:%02d%b' \
+          "${C_WHITE}${C_BOLD}" "${frames:i%n:1}" "${C_RESET}" \
+          "$label" "${C_DIM}" "$((elapsed / 60))" "$((elapsed % 60))" "${C_RESET}"
+        i=$((i + 1))
+      fi
+      sleep 0.15
+    done
+  } < "$log"
   wait "$pid" || rc=$?
   trap - INT TERM
   if (( tty )); then printf '\r\033[2K'; fi
   if (( rc != 0 )); then
-    PKG_ERR="$(awk 'NF {last=$0} END {print last}' "$log" 2>/dev/null || true)"
+    PKG_ERR="$(awk '{gsub(/\033\[[0-9;]*m/, "")} NF {last=$0} END {print last}' "$log" 2>/dev/null || true)"
     if (( rc == 124 || rc == 137 )) && [ -z "$PKG_ERR" ]; then PKG_ERR="таймаут (${limit}с)"; fi
   fi
   rm -f -- "$log"
@@ -457,6 +480,7 @@ dnf_install() {
   fi
   # На VPS с битым IPv6 зеркала dnf зависают до таймаута — повторяем по IPv4.
   if [[ "$PKG" == dnf ]]; then
+    warn "Сбой $PKG — повторяю по IPv4..."
     pkg_run "$label (IPv4)" 120 $SUDO "$PKG" install "${opts[@]}" --setopt=ip_resolve=4 "$@" && return 0
   fi
   return 1
@@ -496,6 +520,7 @@ install_deps() {
   fi
   case "$PKG" in
     apt) install=(apt-get install -y)
+      info "Обновляю индекс пакетов ($PKG)..."
       pkg_run "Обновляю индекс apt" 120 $SUDO apt-get update -y ||
         warn "Не удалось обновить индекс apt${PKG_ERR:+: $PKG_ERR}." ;;
     dnf|yum) install=("$PKG" install -y) ;;
@@ -505,12 +530,12 @@ install_deps() {
     *) warn "Пакетный менеджер не определён."; return 0 ;;
   esac
   if (( ${#need[@]} )); then
-    info "Устанавливаю зависимости: ${need[*]}"
+    info "Устанавливаю зависимости ($PKG): ${need[*]}"
     if [[ "$PKG" == dnf || "$PKG" == yum ]]; then
-      dnf_install "Устанавливаю: ${need[*]}" "${need[@]}" ||
+      dnf_install "Устанавливаю ($PKG): ${need[*]}" "${need[@]}" ||
         warn "Не удалось установить ${need[*]} через $PKG${PKG_ERR:+: $PKG_ERR}."
     else
-      pkg_run "Устанавливаю: ${need[*]}" 180 $SUDO "${install[@]}" "${need[@]}" ||
+      pkg_run "Устанавливаю ($PKG): ${need[*]}" 180 $SUDO "${install[@]}" "${need[@]}" ||
         warn "Не удалось установить часть пакетов через $PKG${PKG_ERR:+: $PKG_ERR}."
     fi
   fi
@@ -520,16 +545,16 @@ install_deps() {
     fi
     if [[ "$PKG" == dnf || "$PKG" == yum ]]; then
       if ! rpm -q epel-release >/dev/null 2>&1; then
-        info "Подключаю репозиторий EPEL для sysbench..."
-        dnf_install "Подключаю EPEL" epel-release ||
+        info "Подключаю репозиторий EPEL ($PKG) для sysbench..."
+        dnf_install "Подключаю EPEL ($PKG)" epel-release ||
           warn "Не удалось подключить EPEL${PKG_ERR:+: $PKG_ERR}."
       fi
-      info "Устанавливаю зависимость: sysbench"
-      dnf_install "Устанавливаю: sysbench" sysbench ||
+      info "Устанавливаю зависимость ($PKG): sysbench"
+      dnf_install "Устанавливаю ($PKG): sysbench" sysbench ||
         warn "Не удалось установить sysbench${PKG_ERR:+: $PKG_ERR}."
     else
-      info "Устанавливаю зависимость: sysbench"
-      pkg_run "Устанавливаю: sysbench" 180 $SUDO "${install[@]}" sysbench ||
+      info "Устанавливаю зависимость ($PKG): sysbench"
+      pkg_run "Устанавливаю ($PKG): sysbench" 180 $SUDO "${install[@]}" sysbench ||
         warn "Не удалось установить sysbench${PKG_ERR:+: $PKG_ERR}."
     fi
   fi
