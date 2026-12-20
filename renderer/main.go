@@ -45,5 +45,9 @@ func run(output, themeName, version string, scale int) error {
 		os.Remove(output)
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		os.Remove(output)
+		return err
+	}
+	return nil
 }

@@ -44,6 +44,10 @@ source ./scriptest.sh
 ) || die "Неверный набор Telegram-тестов."
 bash scriptest.sh --banner | grep -qF "scriptest v$VERSION" || die "Нет баннера."
 (
+  out="$(bash scriptest.sh --list)"
+  [[ "$out" == *'sysbench'* && "$out" == *'net-quality'* && "$out" == *'rkn'* ]]
+) || die "--list не выводит идентификаторы тестов."
+(
   out="$(choose_tests <<< $'99\n1' 2>&1)"
   [[ "$out" == *'Некорректный номер: 99'* ]]
 ) || die "Ошибка неверного номера в меню не отображается после перерисовки."
@@ -159,8 +163,6 @@ source ./scriptest.sh
 OUT="$TMPDIR/отчёт с пробелами"
 SYSINFO_FILE="$OUT/sysinfo.txt"
 run_speed interrupt interrupt 30 'trap "" INT TERM; echo $$ > "$SMOKE_DIR/ready"; exec sleep 30' 'touch "$SMOKE_DIR/fallback"'
-RESULTS=()
-REPORT_LOGS=(sysinfo.txt)
 SH
 (
   # Ждём запуска теста до 20 секунд: на холодном раннере PTY поднимается долго.
@@ -219,8 +221,25 @@ run_test deadline 'Лимит времени' 1 'touch transient.txt; sleep 5'
 echo "default dev venet0 scope link"
 SH
   chmod +x "$fake/ip" || exit 1
-  [[ "$(PATH="$fake:$PATH" default_iface)" == venet0 ]]
-) || die "default_iface неверно разобрал маршрут без via."
+  [[ "$(PATH="$fake:$PATH" default_iface)" == venet0 ]] || exit 1
+  cat > "$fake/ip" <<'SH'
+#!/bin/sh
+if [ "$1" = -6 ]; then echo "default via fe80::1 dev eth6 proto ra"; fi
+SH
+  chmod +x "$fake/ip" || exit 1
+  [[ "$(PATH="$fake:$PATH" default_iface)" == eth6 ]]
+) || die "default_iface неверно разобрал маршрут без via или IPv6-only."
+(
+  fake="$scratch/faketc"
+  mkdir -p "$fake" || exit 1
+  cat > "$fake/tc" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$SMOKE_DIR/tc-calls"
+SH
+  chmod +x "$fake/tc" || exit 1
+  SUDO="" PATH="$fake:$PATH" set_qdisc eth0 pfifo_fast
+  grep -qxF 'qdisc del dev eth0 root' "$scratch/tc-calls"
+) || die "set_qdisc не восстановил pfifo_fast через qdisc del."
 (
   fake="$scratch/fakevirt"
   mkdir -p "$fake" || exit 1
@@ -306,6 +325,21 @@ chmod +x "$ipcheck_stub"
   [ -s "$OUT/ipcheck-v4.txt" ] && [ ! -e "$OUT/ipcheck-v6.txt" ] || exit 3
 ) || die "IP Check Place не пропустил недоступный IPv6."
 (
+  OUT="$(mktemp -d "$scratch/ipcheck-none-XXXXXX")" || exit 1
+  MAKE_PNG=0
+  RESULTS=()
+  REPORT_LOGS=(sysinfo.txt)
+  REPORT_IMAGES=()
+  export IPCHECK_STUB="$ipcheck_stub" IPCHECK_NO4=1 IPCHECK_NO6=1
+  curl() {
+    [[ "$*" == *https://ip.check.place* ]] || return 1
+    cat "$IPCHECK_STUB"
+  }
+  export -f curl
+  run_ipcheck 'IP Check Place' 30
+  [[ "${RESULTS[0]}" == 'ipcheck|FAILED|'* && ! -e "$OUT/ipcheck-v4.txt" && ! -e "$OUT/ipcheck-v6.txt" ]]
+) || die "IP Check Place упал при недоступности и IPv4, и IPv6."
+(
   OUT="$(mktemp -d "$scratch/tls-XXXXXX")" || exit 1
   MAKE_PNG=0
   RESULTS=()
@@ -330,7 +364,7 @@ chmod +x "$ipcheck_stub"
   MAKE_PNG=0
   RESULTS=()
   wget() {
-    [[ "$*" == '-qO- https://censorcheck.tlab.pw' ]] || return 1
+    [[ "$*" == '-q -T 15 -O- https://censorcheck.tlab.pw' ]] || return 1
     echo 'printf "\033[32mOK:10\033[0m  BLOCKED:2  PARTIAL:1  Total:13\n"'
   }
   export -f wget
@@ -348,7 +382,7 @@ chmod +x "$ipcheck_stub"
   RESULTS=()
   wget() {
     case "$*" in
-      '-qO- https://bench.tlab.pw'|'-qO- https://speed.tlab.pw')
+      '-q -T 15 -O- https://bench.tlab.pw'|'-q -T 15 -O- https://speed.tlab.pw')
         cat <<'SH'
 if grep -qa container=lxc /proc/1/environ; then virt=LXC; else virt=Dedicated; fi
 printf 'Virt: %s\n' "$virt"
@@ -379,7 +413,7 @@ SH
   MAKE_PNG=0
   # Подменяем только загрузку: проверяем окружение у sh.
   curl() {
-    [[ "$*" == '-fsSL https://geocheck.ing' ]] || return 1
+    [[ "$*" == '-fsSL --connect-timeout 15 --max-time 60 https://geocheck.ing' ]] || return 1
     cat <<'SH'
 [ "$*" = "--runtime binary" ] && [ "$CLICOLOR_FORCE" = 1 ] && [ "$COLORTERM" = truecolor ] || exit 1
 printf '\033[1;38;2;177;156;255mGeoCheck %s\033[m\n' "$COLORFGBG"
@@ -450,6 +484,12 @@ grep -qxF $'\033[36mURL\033[0m' "$scratch/sanitized.txt" ||
 printf '\033[41;37;1mBADGE\033[0m\n' | sanitize_stream > "$scratch/sanitized.txt"
 grep -qF $'\033[41;37;1mBADGE\033[0m' "$scratch/sanitized.txt" ||
   die "Стандартный фон не сохранился для палитры темы."
+timeout 5 bash -c 'source ./scriptest.sh; printf "DROP\n\033[999999999AOK_FAST\nA\033[K\bB\n" | sanitize_stream' > "$scratch/sanitized.txt" ||
+  die "sanitize_stream завис на большом CSI A."
+[[ "$(cat "$scratch/sanitized.txt")" == $'OK_FAST\nB' ]] ||
+  die "sanitize_stream неверно обработал CSI A или backspace через буфер."
+[[ "$(status_from_rc 143 "$scratch/sanitized.txt")" == TIMEOUT ]] ||
+  die "Код 143 (BusyBox timeout) не распознан как TIMEOUT."
 printf '%s\n' 'if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then' |
   sed 's/-t 1 \&\& //' | grep -qF 'if [[ -z "${NO_COLOR:-}" ]]; then' ||
   die "ipregion: принудительный цвет не применяется."
@@ -468,8 +508,8 @@ ensure_renderer && [[ -x "$RENDER_BIN" ]] || die "Не удалось подго
   sysbench() {
     case "$*" in
       cpu*) echo 'events per second: 2500.00' ;;
-      *memory-oper=read*) echo '42.00 MiB transferred (8523.00 MiB/sec)' ;;
-      *memory-oper=write*) echo '42.00 MiB transferred (7422.00 MiB/sec)' ;;
+      *memory-oper=read*) printf '42.00 MiB transferred (8523.00 MiB/sec)\n\nGeneral statistics:\n    total time: 3.0001s\n' ;;
+      *memory-oper=write*) printf '42.00 MiB transferred (7422.00 MiB/sec)\n\nGeneral statistics:\n    total time: 3.0001s\n' ;;
       *) return 1 ;;
     esac
   }
@@ -534,8 +574,53 @@ LOG
     grep -qF '2 блок' "$OUT/summary.txt" || exit 1
   RESULTS=('yabs|FAILED|00:00:20' 'ipcheck|SKIPPED|—' 'speed-world|FAILED|00:00:01')
   collect_results
-  write_verdict | grep -qF 'Недостаточно данных'
+  write_verdict | grep -qF 'Недостаточно данных' || exit 1
+  # Проверка: Geekbench 5 + совпадение Limited (IPv4) и Block (IPv6) + независимый DNSBL.
+  RESULTS=('yabs|OK|00:00:10' 'ipcheck|OK|00:00:05')
+  SELECTED=(yabs ipcheck)
+  cat > "$OUT/yabs.txt" <<'LOG'
+Geekbench 5 Benchmark Test:
+Single Core     | 1800
+Multi Core      | 5400
+LOG
+  printf 'Service: Netflix Spotify\nStatus: Limited Yes\nDNSBL database: Blacklisted 2\n[scriptest] OK · 00:00:02\n' > "$OUT/ipcheck-v4.txt"
+  printf 'Service: Netflix Spotify\nStatus: Block Yes\nDNSBL database: Blacklisted 0\n[scriptest] OK · 00:00:03\n' > "$OUT/ipcheck-v6.txt"
+  collect_results
+  verdict_gb5="$(write_verdict)"
+  grep -qF 'GB5 1800 / 5400' <<< "$verdict_gb5" &&
+    grep -qF 'блокировки: Netflix' <<< "$verdict_gb5" &&
+    grep -qF 'ограничено: Netflix' <<< "$verdict_gb5" &&
+    grep -qF 'DNSBL: 2' <<< "$verdict_gb5"
 ) || die "Оценки по YABS, IPQuality или недоступным данным неверны."
+(
+  # Проверяем bench_steal при отрицательной дельте idle (Linux NO_HZ) и upload >900 Мбит/с в bench_quality.
+  head() {
+    if [[ "$*" == '-n 1 /proc/stat' ]]; then
+      sample=$(( ${sample:-0}+1 ))
+      if (( sample == 3 )); then
+        echo "cpu 300 0 0 90 0 0 0 9 0 0"
+      else
+        echo "cpu $((sample*100)) 0 0 $((sample*50)) 0 0 0 $((sample*3)) 0 0"
+      fi
+    else command head "$@"; fi
+  }
+  export -f head
+  out_steal="$(bench_steal)" || exit 1
+  grep -qF 'CPU Steal:' <<< "$out_steal" || exit 1
+  ping() {
+    printf '64 bytes from test time=5.0 ms\n64 bytes from test time=5.5 ms\n2 packets transmitted, 2 received\n'
+  }
+  curl() {
+    case "$*" in
+      *"__up"*) sleep 0.2; printf '200 16777216 0.02 0.01\n' ;;
+      *)        sleep 0.2; printf '200 25000000 0.02\n' ;;
+    esac
+  }
+  export -f ping curl
+  out_nq="$(bench_quality)" || exit 1
+  ul_mbps="$(sed -E $'s/\033\\[[0-9;]*m//g' <<< "$out_nq" | awk '/ОТДАЧА/ && match($0, /[0-9]+ Мбит\/с/) { print substr($0, RSTART, RLENGTH)+0; exit }')"
+  (( ul_mbps > 900 ))
+) || die "bench_steal (NO_HZ) или многопоточный upload >900 Мбит/с в bench_quality не сработали."
 (
   # Проверяем dnf_install: живой вывод лога, ретрай по IPv4 и причина ошибки при сбое.
   PKG=dnf; SUDO=""
@@ -586,8 +671,6 @@ exec "$REAL_RENDER" "$@"
 SH
 chmod +x "$RENDER_BIN"
 export RENDER_TIMEOUT=10
-detect_pkg
-setup_privileges
 # Ретрай: первая попытка рендера падает, вторая должна спасти скриншот.
 export RENDER_FAIL_FIRST=1
 render_pngs sysinfo.txt
@@ -730,6 +813,9 @@ disable_bbr || die "BBR не выключился."
 ) || die "После отказа ядра включить BBR остался конфиг или изменилась очередь."
 if SSH_CONNECTION='2001:db8::1 999 2001:db8::2 22' disable_ipv6 <<< y; then
   die "IPv6 отключён внутри IPv6 SSH-сессии."
+fi
+if SSH_CONNECTION='' SSH_CLIENT='2001:db8::1 999 22' disable_ipv6 <<< y; then
+  die "IPv6 отключён внутри IPv6 SSH-сессии (SSH_CLIENT)."
 fi
 SSH_CONNECTION='192.0.2.1 999 192.0.2.2 22' disable_ipv6 <<< y || die "IPv6 не отключён."
 grep -qxF 'net.ipv6.conf.all.disable_ipv6=1' "$scratch/sysctl-writes" || die "Не изменены текущие интерфейсы."

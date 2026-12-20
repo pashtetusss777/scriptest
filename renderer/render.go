@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"image"
 	"image/color"
 	"math"
 )
@@ -26,6 +25,7 @@ const (
 	footerBottom   = 20.0
 	maxWidth       = 11000
 	maxHeight      = 180000
+	maxPixels      = 200_000_000
 )
 
 type renderer struct {
@@ -99,7 +99,7 @@ func newRenderer(t theme, rows [][]cell, cols int, scale int, version string) (*
 	if err != nil {
 		return nil, err
 	}
-	adv := float64(body.advance()) / 64
+	adv := float64(body.spaceAdv) / 64
 	if adv <= 0 {
 		return nil, errors.New("шрифт не даёт ширину символа")
 	}
@@ -124,7 +124,11 @@ func newRenderer(t theme, rows [][]cell, cols int, scale int, version string) (*
 		}
 		r.promoW += it.gap * s
 	}
-	leftW := measureFoot(foot, ">_ scriptest v"+version)
+	verLabel := " scriptest"
+	if version != "" {
+		verLabel += " v" + version
+	}
+	leftW := measureFoot(foot, ">_"+verLabel)
 	need := leftW + footerGap*s + r.promoW
 	winW := math.Max(minWindowWidth*s, float64(cols)*adv+2*padX*s)
 	if need > winW {
@@ -137,7 +141,7 @@ func newRenderer(t theme, rows [][]cell, cols int, scale int, version string) (*
 	r.baseline0 = r.textTop + float64(body.ascent)/64
 	r.w = int(math.Round(r.winR + marginX*s))
 	r.h = int(math.Round(r.winB + footerZone*s))
-	if r.w > maxWidth || r.h > maxHeight {
+	if r.w > maxWidth || r.h > maxHeight || int64(r.w)*int64(r.h) > maxPixels {
 		return nil, errors.New("лог слишком длинный для одного PNG")
 	}
 	r.footerX = r.winL
@@ -280,16 +284,33 @@ func (r *renderer) drawText(buf []byte, y int) {
 	if last > len(r.rows) {
 		last = len(r.rows)
 	}
+	// Два прохода: сначала фоны всех ячеек, затем глифы, чтобы bold и выносные
+	// элементы не затирались фоном соседней ячейки.
 	for i := first; i < last; i++ {
 		rowTop := r.textTop + float64(i)*r.lh
+		if float64(y) < rowTop || float64(y) >= rowTop+r.lh {
+			continue
+		}
+		for col, c := range r.rows[i] {
+			bg := c.bg
+			if c.reverse {
+				bg = c.fg
+			}
+			if bg.A != 0 {
+				x := r.textX + float64(col)*r.advPx
+				fillSpan(buf, int(math.Round(x)), int(math.Round(x+r.advPx)), bg)
+			}
+		}
+	}
+	for i := first; i < last; i++ {
 		baseline := int(math.Round(r.baseline0 + float64(i)*r.lh))
 		for col, c := range r.rows[i] {
-			r.drawCell(buf, y, r.textX+float64(col)*r.advPx, rowTop, baseline, c)
+			r.drawCellFg(buf, y, r.textX+float64(col)*r.advPx, baseline, c)
 		}
 	}
 }
 
-func (r *renderer) drawCell(buf []byte, y int, x, rowTop float64, baseline int, c cell) {
+func (r *renderer) drawCellFg(buf []byte, y int, x float64, baseline int, c cell) {
 	x0 := int(math.Round(x))
 	x1 := int(math.Round(x + r.advPx))
 	fg, bg := c.fg, c.bg
@@ -299,33 +320,31 @@ func (r *renderer) drawCell(buf []byte, y int, x, rowTop float64, baseline int, 
 		}
 		fg, bg = bg, fg
 	}
-	if bg.A != 0 && float64(y) >= rowTop && float64(y) < rowTop+r.lh {
-		fillSpan(buf, x0, x1, bg)
+	if c.dim {
+		back := r.t.window
+		if bg.A != 0 {
+			back = bg
+		}
+		fg = mix(fg, back, 0.45)
 	}
 	if c.char != ' ' && c.char != 0 {
 		g := r.body.glyph(c.char)
 		if g.mask != nil {
-			color := fg
-			if c.dim {
-				back := r.t.window
-				if bg.A != 0 {
-					back = bg
-				}
-				color = mix(fg, back, 0.45)
-			}
 			gx := x0 + g.offX
 			gy := baseline + g.offY
-			drawMask(buf, g, gx, gy, y, color)
+			drawMask(buf, g, gx, gy, y, fg)
 			if c.bold {
 				// Второй проход со сдвигом на пиксель заменяет отдельный жирный шрифт.
-				drawMask(buf, g, gx+1, gy, y, color)
+				drawMask(buf, g, gx+1, gy, y, fg)
 			}
 		}
 	}
-	if c.underline && y >= baseline+2*int(r.scale) && y < baseline+3*int(r.scale) {
+	thick := int(r.scale)
+	if c.underline && y >= baseline+2*thick && y < baseline+3*thick {
 		fillSpan(buf, x0, x1, fg)
 	}
-	if c.strike && y == baseline-int(0.32*bodyFontSize*r.scale) {
+	strikeY := baseline - int(0.32*bodyFontSize*r.scale)
+	if c.strike && y >= strikeY && y < strikeY+thick {
 		fillSpan(buf, x0, x1, fg)
 	}
 }
@@ -335,18 +354,18 @@ func drawMask(buf []byte, g glyph, gx, gy, y int, c color.RGBA) {
 	if y < gy || y >= gy+mb.Dy() {
 		return
 	}
-	my := y - gy
 	w := len(buf) / 4
-	for px := gx; px < gx+mb.Dx(); px++ {
-		if px < 0 || px >= w {
-			continue
-		}
-		mx := px - gx
-		if !image.Pt(mx, my).In(mb) {
-			continue
-		}
-		a := g.mask.AlphaAt(mx, my).A
-		if a != 0 {
+	start := gx
+	if start < 0 {
+		start = 0
+	}
+	end := gx + mb.Dx()
+	if end > w {
+		end = w
+	}
+	row := g.mask.Pix[(y-gy)*g.mask.Stride:]
+	for px := start; px < end; px++ {
+		if a := row[px-gx]; a != 0 {
 			blendAt(buf, px, c, uint32(a))
 		}
 	}
@@ -360,7 +379,11 @@ func (r *renderer) drawFooter(buf []byte, y int) {
 	}
 	x := r.footerX
 	x = r.drawString(buf, y, x, base, ">_", r.t.accent, false)
-	r.drawString(buf, y, x, base, " scriptest v"+r.version, r.t.footer, false)
+	verLabel := " scriptest"
+	if r.version != "" {
+		verLabel += " v" + r.version
+	}
+	r.drawString(buf, y, x, base, verLabel, r.t.footer, false)
 
 	x = r.winR - r.promoW
 	cy := r.footerBase - 0.35*footerFontSize*r.scale

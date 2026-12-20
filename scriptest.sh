@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.4.8"
+VERSION="0.5.0"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -199,7 +199,7 @@ list_tests() {
   printf '%s\n' "Доступные тесты:"
   for t in "${TESTS[@]}"; do
     IFS='|' read -r id title tmo <<< "$t"
-    printf '  %2d) %s\n' "$i" "$title"
+    printf '  %2d) %-12s %s\n' "$i" "$id" "$title"
     i=$((i+1))
   done
   printf '\n  --all: основные тесты без быстрых\n  --quick: %s\n  --telegram: %s\n' "$QUICK_TESTS" "$TELEGRAM_TESTS"
@@ -246,13 +246,17 @@ modprobe_load() {
 }
 
 default_iface() {
-  local bin=""
+  local bin="" dev=""
   if command -v ip >/dev/null 2>&1; then bin="ip"
   elif [ -x /usr/sbin/ip ]; then bin="/usr/sbin/ip"
   elif [ -x /sbin/ip ]; then bin="/sbin/ip"
   fi
   [ -n "$bin" ] || return 0
-  "$bin" route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'
+  dev="$("$bin" route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+  if [ -z "$dev" ]; then
+    dev="$("$bin" -6 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+  fi
+  [ -z "$dev" ] || printf '%s\n' "$dev"
 }
 
 set_qdisc() {
@@ -263,6 +267,11 @@ set_qdisc() {
   elif [ -x /sbin/tc ]; then bin="/sbin/tc"
   fi
   [ -n "$bin" ] || return 0
+  if [[ "$q" == pfifo_fast ]]; then
+    # pfifo_fast нельзя задать через replace: возвращается удалением корневой очереди.
+    $SUDO "$bin" qdisc del dev "$dev" root >/dev/null 2>&1 || true
+    return 0
+  fi
   $SUDO "$bin" qdisc replace dev "$dev" root "$q" >/dev/null 2>&1 ||
     warn "Не удалось переключить очередь $dev на $q. Изменено только значение по умолчанию."
 }
@@ -318,7 +327,7 @@ enable_bbr() {
      ! tmp="$($SUDO mktemp "$BBR_CONF.XXXXXX")" ||
      ! printf '%s\nnet.core.default_qdisc=%s\nnet.ipv4.tcp_congestion_control=bbr\n' "$note" "$target" |
        $SUDO tee "$tmp" >/dev/null ||
-     ! $SUDO chmod 644 "$tmp" || ! $SUDO mv -fT -- "$tmp" "$BBR_CONF"; then
+     ! $SUDO chmod 644 "$tmp" || [ -d "$BBR_CONF" ] || ! $SUDO mv -f -- "$tmp" "$BBR_CONF"; then
     [ -z "${tmp:-}" ] || $SUDO rm -f -- "$tmp"
     sysctl_write "net.core.default_qdisc=$qdisc" || warn "Не удалось вернуть $qdisc."
     sysctl_write "net.ipv4.tcp_congestion_control=$cc" || warn "Не удалось вернуть $cc."
@@ -367,9 +376,12 @@ disable_bbr() {
 }
 
 disable_ipv6() {
-  local peer address previous
-  IFS=' ' read -r peer _ address _ <<< "${SSH_CONNECTION:-}"
-  if [[ "$peer" == *:* || "$address" == *:* ]]; then
+  local peer address previous ssh_who=""
+  IFS=' ' read -r peer _ address _ <<< "${SSH_CONNECTION:-${SSH_CLIENT:-}}"
+  if [[ -z "$peer" ]]; then
+    ssh_who="$(who -m 2>/dev/null || true)"
+  fi
+  if [[ "$peer" == *:* || "$address" == *:* || "$ssh_who" == *\(*:*:*\)* ]]; then
     warn "Нельзя отключить IPv6 из обнаруженной IPv6 SSH-сессии."
     return 1
   fi
@@ -407,7 +419,7 @@ PKG_ERR=""
 
 pkg_run() {
   local label="$1" limit="$2"; shift 2
-  local log rc=0 pid start=$SECONDS elapsed i=0 frames n tty=0
+  local log rc=0 pid start=$SECONDS elapsed i=0 frames n tty=0 cols
   local line pending="" batch done=0
   local -a cmd=("$@")
   PKG_ERR=""
@@ -422,18 +434,29 @@ pkg_run() {
     if timeout_has_fg; then tcmd+=(--foreground); fi
     cmd=("${tcmd[@]}" "$limit" "${cmd[@]}")
   fi
+  # Ставим sudo снаружи timeout, чтобы при таймауте/Ctrl+C не упереться в EPERM.
+  if [ -n "$SUDO" ]; then
+    cmd=("$SUDO" "${cmd[@]}")
+  fi
   [ -t 1 ] && tty=1
   case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
     *UTF-8*|*utf-8*|*UTF8*|*utf8*) frames="⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" ;;
     *)                             frames="|/-\\" ;;
   esac
   n=${#frames}
+  cols="${COLUMNS:-}"
+  [ -n "$cols" ] || cols="$(tput cols 2>/dev/null || printf 80)"
+  case "$cols" in ''|*[!0-9]*) cols=80 ;; esac
+  if (( cols > 24 )); then label="${label:0:$((cols - 16))}"; else label=""; fi
   "${cmd[@]}" </dev/null >"$log" 2>&1 &
   pid=$!
   trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -f -- "$log"; [ -t 1 ] && printf "\r\033[2K"; exit 130' INT TERM
   {
     while :; do
       kill -0 "$pid" 2>/dev/null || done=1
+      if (( ! done && SECONDS - start > limit + 15 )); then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
       batch=""
       while IFS= read -r line; do
         batch+="$pending$line"$'\n'
@@ -462,7 +485,7 @@ pkg_run() {
   if (( tty )); then printf '\r\033[2K'; fi
   if (( rc != 0 )); then
     PKG_ERR="$(awk '{gsub(/\033\[[0-9;]*m/, "")} NF {last=$0} END {print last}' "$log" 2>/dev/null || true)"
-    if (( rc == 124 || rc == 137 )) && [ -z "$PKG_ERR" ]; then PKG_ERR="таймаут (${limit}с)"; fi
+    if (( rc == 124 || rc == 137 || rc == 143 )) && [ -z "$PKG_ERR" ]; then PKG_ERR="таймаут (${limit}с)"; fi
   fi
   rm -f -- "$log"
   return "$rc"
@@ -475,19 +498,19 @@ dnf_install() {
   if grep -qs '^\[epel-cisco-openh264\]' /etc/yum.repos.d/*.repo 2>/dev/null; then
     opts+=(--disablerepo=epel-cisco-openh264)
   fi
-  if pkg_run "$label" 120 $SUDO "$PKG" install "${opts[@]}" "$@"; then
+  if pkg_run "$label" 120 "$PKG" install "${opts[@]}" "$@"; then
     return 0
   fi
   # На VPS с битым IPv6 зеркала dnf зависают до таймаута — повторяем по IPv4.
   if [[ "$PKG" == dnf ]]; then
     warn "Сбой $PKG — повторяю по IPv4..."
-    pkg_run "$label (IPv4)" 120 $SUDO "$PKG" install "${opts[@]}" --setopt=ip_resolve=4 "$@" && return 0
+    pkg_run "$label (IPv4)" 120 "$PKG" install "${opts[@]}" --setopt=ip_resolve=4 "$@" && return 0
   fi
   return 1
 }
 
 install_deps() {
-  local cmd pkg id need_sysbench=0
+  local cmd pkg id need_sysbench=0 os_id=""
   local -a commands=(curl timeout) need=() install=()
   (( MAKE_PNG && MAKE_ZIP )) && commands+=(zip unzip)
   for id in "${SELECTED[@]}"; do
@@ -500,12 +523,15 @@ install_deps() {
     esac
   done
   for cmd in "${commands[@]}"; do
-    command -v "$cmd" >/dev/null && continue
+    if command -v "$cmd" >/dev/null 2>&1; then
+      # BusyBox unzip не поддерживает -Z1: на Alpine доставляем Info-ZIP unzip.
+      if [[ "$cmd" == unzip ]] && ! unzip -hh 2>&1 | grep -q -- '-Z'; then :; else continue; fi
+    fi
     pkg="$cmd"
     case "$cmd:$PKG" in
       timeout:*) pkg=coreutils ;;
       ping:apt) pkg=iputils-ping ;; ping:*) pkg=iputils ;;
-      nc:dnf|nc:yum) pkg=nmap-ncat ;; nc:pacman) pkg=gnu-netcat ;; nc:*) pkg=netcat-openbsd ;;
+      nc:dnf|nc:yum) pkg=nmap-ncat ;; nc:pacman) pkg=openbsd-netcat ;; nc:*) pkg=netcat-openbsd ;;
       dig:apt|nslookup:apt) pkg=dnsutils ;; dig:pacman|nslookup:pacman) pkg=bind ;;
       dig:apk|nslookup:apk) pkg=bind-tools ;; dig:*|nslookup:*) pkg=bind-utils ;;
       ip:dnf|ip:yum|ss:dnf|ss:yum) pkg=iproute ;; ip:*|ss:*) pkg=iproute2 ;;
@@ -515,19 +541,25 @@ install_deps() {
   done
   [[ "$PKG" == pacman ]] && need_sysbench=0
   (( ${#need[@]} || need_sysbench )) || return 0
+  case "$PKG" in
+    apt|dnf|yum|pacman|zypper|apk) ;;
+    *) warn "Пакетный менеджер не определён."; return 0 ;;
+  esac
   if [ -n "$SUDO" ]; then
-    $SUDO -v || warn "Не удалось получить права sudo для установки пакетов."
+    if ! $SUDO -v; then
+      warn "Не удалось получить права sudo — пропускаю установку пакетов."
+      return 0
+    fi
   fi
   case "$PKG" in
     apt) install=(apt-get install -y)
       info "Обновляю индекс пакетов ($PKG)..."
-      pkg_run "Обновляю индекс apt" 120 $SUDO apt-get update -y ||
+      pkg_run "Обновляю индекс apt" 120 apt-get update -y ||
         warn "Не удалось обновить индекс apt${PKG_ERR:+: $PKG_ERR}." ;;
-    dnf|yum) install=("$PKG" install -y) ;;
-    pacman) install=(pacman -S --noconfirm --needed) ;;
+    dnf|yum) ;;
+    pacman) install=(pacman -Sy --noconfirm --needed) ;;
     zypper) install=(zypper --non-interactive install) ;;
     apk) install=(apk add --no-cache) ;;
-    *) warn "Пакетный менеджер не определён."; return 0 ;;
   esac
   if (( ${#need[@]} )); then
     info "Устанавливаю зависимости ($PKG): ${need[*]}"
@@ -535,7 +567,7 @@ install_deps() {
       dnf_install "Устанавливаю ($PKG): ${need[*]}" "${need[@]}" ||
         warn "Не удалось установить ${need[*]} через $PKG${PKG_ERR:+: $PKG_ERR}."
     else
-      pkg_run "Устанавливаю ($PKG): ${need[*]}" 180 $SUDO "${install[@]}" "${need[@]}" ||
+      pkg_run "Устанавливаю ($PKG): ${need[*]}" 180 "${install[@]}" "${need[@]}" ||
         warn "Не удалось установить часть пакетов через $PKG${PKG_ERR:+: $PKG_ERR}."
     fi
   fi
@@ -544,7 +576,8 @@ install_deps() {
       $SUDO -nv 2>/dev/null || $SUDO -v || true
     fi
     if [[ "$PKG" == dnf || "$PKG" == yum ]]; then
-      if ! rpm -q epel-release >/dev/null 2>&1; then
+      os_id="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID:-}")"
+      if [[ "$os_id" != fedora ]] && ! rpm -q epel-release >/dev/null 2>&1; then
         info "Подключаю репозиторий EPEL ($PKG) для sysbench..."
         dnf_install "Подключаю EPEL ($PKG)" epel-release ||
           warn "Не удалось подключить EPEL${PKG_ERR:+: $PKG_ERR}."
@@ -554,7 +587,7 @@ install_deps() {
         warn "Не удалось установить sysbench${PKG_ERR:+: $PKG_ERR}."
     else
       info "Устанавливаю зависимость ($PKG): sysbench"
-      pkg_run "Устанавливаю ($PKG): sysbench" 180 $SUDO "${install[@]}" sysbench ||
+      pkg_run "Устанавливаю ($PKG): sysbench" 180 "${install[@]}" sysbench ||
         warn "Не удалось установить sysbench${PKG_ERR:+: $PKG_ERR}."
     fi
   fi
@@ -589,14 +622,14 @@ ensure_renderer() {
   case "$os/$arch" in
     Linux/x86_64)
       asset=scriptest-render-linux-amd64
-      hash=22ae0744ee9b678c69bb33d684f68dbf79970119a61c8b65857b5bc7fe3aed06 ;;
+      hash=fe80418a2a1d71e18cfa90ea66c884be8be25aa9e225fffc1ee2557b6cf73799 ;;
     Linux/aarch64|Linux/arm64)
       asset=scriptest-render-linux-arm64
-      hash=7157b0d96bc18727c2b8dffdb39e0dc643b3af604040ec610fee0f2696cad737 ;;
+      hash=87baba70da7eaa395809457c4492a90ba294bd7eb669646aa918b229c5462dd3 ;;
     *) warn "Нет рендерера для $os/$arch. Оставлю текстовые логи."; return 1 ;;
   esac
   RENDER_DIR="$(mktemp -d)" || return 1
-  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v6/$asset"
+  url="https://github.com/pashtetusss777/scriptest/releases/download/renderer-v7/$asset"
   info "Готовлю рендерер ($os/$arch)..."
   if ! curl -fsSL --retry 1 --max-time 120 "$url" -o "$RENDER_DIR/render"; then
     cleanup_renderer
@@ -661,7 +694,9 @@ setup_workdir() {
   [ -n "$ram_gb" ] || ram_gb="?"
   disk="$(df -Ph / 2>/dev/null | awk 'NR==2{print $2}')"
   [ -n "$disk" ] || disk="?"
-  ip="$(curl -4 -fs --max-time 10 https://ifconfig.me 2>/dev/null || curl -4 -fs --max-time 10 https://api.ipify.org 2>/dev/null || echo 'unknown')"
+  ip="$(curl -4 -fs --connect-timeout 3 --max-time 5 https://ifconfig.me 2>/dev/null ||
+        curl -4 -fs --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null ||
+        curl -fs --connect-timeout 3 --max-time 5 https://ifconfig.me 2>/dev/null || echo 'unknown')"
   kernel="$(uname -r)"
   virt="$(systemd-detect-virt 2>/dev/null)" || true
   [ -n "$virt" ] || virt="?"
@@ -707,21 +742,29 @@ sanitize_stream() {
     # CR возвращает курсор в начало строки: остаётся только последний кадр.
     while ((p = index(s, cr)) > 0) { cur = ""; s = substr(s, p + 1) }
     while ((p = index(s, bs)) > 0) {
-      pre = substr(s, 1, p - 1)
-      i = length(pre)
-      while (i > 0) { b = substr(pre, i, 1); if (b < "\200" || b > "\277") break; i-- }
-      if (i > 0) i--
-      s = substr(pre, 1, i) substr(s, p + 1)
+      if (p > 1) {
+        pre = substr(s, 1, p - 1)
+        i = length(pre)
+        while (i > 0) { b = substr(pre, i, 1); if (b < "\200" || b > "\277") break; i-- }
+        if (i > 0) i--
+        s = substr(pre, 1, i) substr(s, p + 1)
+      } else {
+        i = length(cur)
+        while (i > 0) { b = substr(cur, i, 1); if (b < "\200" || b > "\277") break; i-- }
+        if (i > 0) i--
+        cur = substr(cur, 1, i)
+        s = substr(s, 2)
+      }
     }
     cur = cur s
   }
   # Скрипты рисуют баннеры/прогресс, а затем стирают их курсором вверх.
   # Без этого реклама IPQuality остаётся в логе и портит скриншот.
   function cursor_up(n) {
-    while (n-- > 0) {
-      if (cur != "") cur = ""
-      else if (nb > 0) nb--
-    }
+    if (n <= 0) return
+    if (cur != "") { cur = ""; n-- }
+    nb -= n
+    if (nb < 0) nb = 0
   }
   {
     line = $0
@@ -820,30 +863,32 @@ run_job() {
   (
     work="$(mktemp -d "$OUT/.bench-$id-XXXXXX")" || exit 125
     trap 'rm -rf -- "$work"' EXIT
-    cd -- "$work" || exit 125
+    mkdir -p "$work/run" || exit 125
+    cd -- "$work/run" || exit 125
     local runner=''
     trap '[[ -z "$runner" ]] || kill -KILL -- "-$runner" 2>/dev/null; wait 2>/dev/null; if [ -t 1 ]; then printf "\r\033[2K\033[0m"; fi; exit 130' INT TERM
     set -m
     # timeout у GNU уводит ребёнка в свою группу (setpgid): --foreground держит
     # его в группе раннера, иначе kill по группе после Ctrl+C его не достанет.
     # Запускаем сам бинарник: фон с функцией-обёрткой сломал бы группу раннера.
-    local -a timeout_cmd=(timeout)
-    if timeout_has_k; then timeout_cmd+=(-k 15); fi
-    if timeout_has_fg; then timeout_cmd+=(--foreground); fi
-    timeout_cmd+=("$tmo")
+    local -a timeout_cmd=()
+    if command -v timeout >/dev/null 2>&1; then
+      timeout_cmd=(timeout)
+      if timeout_has_k; then timeout_cmd+=(-k 15); fi
+      if timeout_has_fg; then timeout_cmd+=(--foreground); fi
+      timeout_cmd+=("$tmo")
+    fi
     if stdbuf_ok; then timeout_cmd+=(stdbuf -oL -eL); fi
-    : > raw || exit 125
-    TMPDIR="$work" "${timeout_cmd[@]}" bash -o pipefail -c "$cmd" </dev/null > raw 2>&1 &
+    : > "$work/raw" || exit 125
+    TMPDIR="$work/run" "${timeout_cmd[@]}" bash -o pipefail -c "$cmd" </dev/null > "$work/raw" 2>&1 &
     runner=$!
     set +m
-    show_live "$runner" "$label" "$tmo" < raw
+    show_live "$runner" "$label" "$tmo" < "$work/raw"
     wait "$runner"; rc=$?
-    # --foreground сигналит только оболочке. Потомки ещё могут писать в raw.
-    if (( rc == 124 || rc == 137 || rc == 143 )); then
-      kill -KILL -- "-$runner" 2>/dev/null || true
-    fi
+    # Добиваем оставшихся фоновых потомков независимо от кода выхода.
+    kill -KILL -- "-$runner" 2>/dev/null || true
     runner=''
-    sanitize_stream < raw >> "$log" || exit 125
+    sanitize_stream < "$work/raw" >> "$log" || exit 125
     exit "$rc"
   )
 }
@@ -851,7 +896,8 @@ run_job() {
 # status_from_rc <rc> <log>
 status_from_rc() {
   local rc="$1" log="$2"
-  if (( rc == 124 || rc == 137 )); then printf 'TIMEOUT'
+  # GNU timeout возвращает 124/137, BusyBox timeout (Alpine) — 143.
+  if (( rc == 124 || rc == 137 || rc == 143 )); then printf 'TIMEOUT'
   elif (( rc >= 128 )); then printf 'KILLED'
   elif (( rc != 0 )) || ! awk '{gsub(/\033\[[0-9;]*m/, ""); if (/[^[:space:]]/) {seen=1; exit}} END {exit !seen}' "$log"; then printf 'FAILED'
   else printf 'OK'; fi
@@ -894,7 +940,7 @@ run_test() {
   announce_result "$id" "$rc" "$status" "$duration"
   printf '\n[scriptest] %s · %s\n' "$status" "$duration" >> "$log" ||
     die "Не удалось дописать $log"
-  [[ " ${REPORT_LOGS[*]} " == *" $id.txt "* ]] || REPORT_LOGS+=("$id.txt")
+  [[ " ${REPORT_LOGS[*]:-} " == *" $id.txt "* ]] || REPORT_LOGS+=("$id.txt")
   RESULTS+=("$id|$status|$duration")
   render_pngs "$id.txt"
 }
@@ -925,9 +971,9 @@ run_ipcheck() {
     part_start=$SECONDS
     # Код 60 у curl означает ошибку TLS, у IPQuality — отсутствие IPv6.
     run_job "ipcheck-$fam" "$label" "$rem" \
-      "curl -fsSL https://ip.check.place > ipcheck.sh || exit 1; bash ipcheck.sh -p -l en $flag 2>/dev/null" "$log"
+      "curl -fsSL --connect-timeout 15 --max-time 60 https://ip.check.place > ipcheck.sh || exit 1; bash ipcheck.sh -p -l en $flag 2>/dev/null" "$log"
     rc=$?
-    if (( rc == 130 )); then exit 130; fi
+    if (( rc == 130 )); then rm -f -- "$log"; exit 130; fi
     if (( rc == 125 )); then die "Не удалось запустить тест или сохранить вывод в $log"; fi
     part_elapsed=$((SECONDS - part_start))
     pdur="$(format_duration "$part_elapsed")"
@@ -944,7 +990,9 @@ run_ipcheck() {
       rc=1
     fi
     pstatus="$(status_from_rc "$rc" "$log")"
-    if [[ "$pstatus" != OK && "$bad_rc" -eq 0 ]]; then bad_rc=$rc; fi
+    if [[ "$pstatus" == TIMEOUT ]]; then bad_rc=$rc
+    elif [[ "$pstatus" == KILLED && "$bad_rc" -lt 128 ]]; then bad_rc=$rc
+    elif [[ "$pstatus" != OK && "$bad_rc" -eq 0 ]]; then bad_rc=$rc; fi
     printf '\n[scriptest] %s · %s\n' "$pstatus" "$pdur" >> "$log" ||
       die "Не удалось дописать $log"
     logs+=("ipcheck-$fam.txt")
@@ -969,7 +1017,7 @@ run_ipcheck() {
   if (( rem < 1 )); then
     [[ "$status" == OK ]] && status=PARTIAL
     (( ${#statuses[@]} )) || status=TIMEOUT
-  elif [[ "$status" != OK && " ${statuses[*]} " == *" OK "* ]]; then
+  elif [[ "$status" != OK && " ${statuses[*]:-} " == *" OK "* ]]; then
     status=PARTIAL
   fi
   announce_result ipcheck "$bad_rc" "$status" "$duration"
@@ -1074,7 +1122,7 @@ run_speed() {
   local id="$1" title="$2" tmo="$3" primary="$4" fallback="$5"
   run_test "$id" "$title" "$tmo" "$primary"
 
-  if [[ "${RESULTS[-1]}" != "$id|OK|"* ]]; then
+  if [[ "${RESULTS[${#RESULTS[@]}-1]}" != "$id|OK|"* ]]; then
     warn "Первичный скрипт для '$id' не дал результата — пробую фоллбек."
     run_test "$id-fallback" "Резервный тест — ${title#* — }" "$tmo" "$fallback"
   fi
@@ -1193,9 +1241,11 @@ bench_steal() {
       idle = $5; iow = $6; st = $9
       busy = total - idle - iow - st
       if (NR > 1) {
-        dt = total - pTot; ds = st - pSt; di = idle - pIdle; dw = iow - pIow; db = busy - pBusy
-        if (dt <= 0 || ds < 0 || ds > dt) exit 1
+        ds = st - pSt; di = idle - pIdle; dw = iow - pIow; db = busy - pBusy
+        if (ds < 0) exit 1
         if (di < 0) di = 0; if (dw < 0) dw = 0; if (db < 0) db = 0
+        dt = ds + di + dw + db
+        if (dt <= 0) exit 1
         ns++
         spct[ns] = 100 * ds / dt
         bpct[ns] = 100 * db / dt
@@ -1205,7 +1255,7 @@ bench_steal() {
         if (spct[ns] > peak) peak = spct[ns]
         totTicks += dt; totSt += ds; totBusy += db; totIow += dw; totIdle += di
       }
-      pTot = total; pSt = st; pIdle = idle; pIow = iow; pBusy = busy
+      pSt = st; pIdle = idle; pIow = iow; pBusy = busy
     }
     END {
       if (NR != 6 || !totTicks || ns != 5) exit 1
@@ -1278,8 +1328,8 @@ bench_ram() {
   for op in read write; do
     rate="$(sysbench memory --threads=1 --memory-block-size=32M --memory-total-size=4096G \
       --time=3 --memory-oper="$op" run |
-      awk '/MiB transferred/ && match($0, /[0-9.]+ MiB\/sec/) {
-        printf "%.2f\n", substr($0, RSTART, RLENGTH) + 0; ok=1; exit
+      awk '!ok && /MiB transferred/ && match($0, /[0-9.]+ MiB\/sec/) {
+        printf "%.2f\n", substr($0, RSTART, RLENGTH) + 0; ok=1
       } END { if (!ok) exit 1 }')" || { echo "Не удалось измерить $op."; return 1; }
     if [[ "$op" == read ]]; then r_rate="$rate"; else w_rate="$rate"; fi
   done
@@ -1355,11 +1405,24 @@ bench_quality() {
   total=${#mirrors[@]}
   dir="$(mktemp -d)" || return 1
 
+  # Определяем поддерживаемые флаги ping один раз (GNU iputils vs BusyBox/Alpine).
+  local -a ping_probe=() bloat_ping=()
+  if ping -n -c 1 -i 0.25 -W 1 127.0.0.1 >/dev/null 2>&1; then
+    ping_probe=(ping -n -c 10 -i 0.25 -W 2)
+    bloat_ping=(ping -n -c 12 -i 0.25 -W 1)
+  elif ping -n -c 1 -W 1 127.0.0.1 >/dev/null 2>&1; then
+    ping_probe=(ping -n -c 5 -W 2)
+    bloat_ping=(ping -n -c 4 -W 1)
+  else
+    ping_probe=(ping -c 5 -W 2)
+    bloat_ping=(ping -c 4 -W 1)
+  fi
+
   # Фаза 1: параллельный замер RTT, джиттера, потерь и выборки для спарклайна.
   for ((i=0; i<total; i++)); do
     (
       IFS='|' read -r cc city tag host dl ul <<< "${mirrors[$i]}"
-      raw="$(ping -n -c 10 -i 0.25 -W 2 "$host" 2>&1)" || true
+      raw="$("${ping_probe[@]}" "$host" 2>&1)" || true
       parsed="$(awk '
         /packets transmitted/ {sent=$1; got=$4}
         /bytes from/ && match($0, /time[=<][0-9.]+/) {
@@ -1373,31 +1436,21 @@ bench_quality() {
           if (!sent || got<2 || n!=got || got>sent) exit 1
           printf "%.2f\t%.2f\t%.2f\t%.1f\t%s\ticmp\n", sum/n, mn, jitter/(n-1), 100*(sent-got)/sent, s
         }' <<< "$raw")" || parsed=""
-      if [ -z "$parsed" ]; then
-        raw="$(ping -n -c 5 -W 2 "$host" 2>&1)" || true
-        parsed="$(awk '
-          /packets transmitted/ {sent=$1; got=$4}
-          /bytes from/ && match($0, /time[=<][0-9.]+/) {
-            t=substr($0, RSTART+5, RLENGTH-5)+0
-            if (n) jitter += (t>last ? t-last : last-t)
-            if (!n || t<mn) mn=t
-            last=t; sum+=t; n++
-            s = (s=="" ? sprintf("%.2f", t) : s "," sprintf("%.2f", t))
-          }
-          END {
-            if (!sent || got<2 || n!=got || got>sent) exit 1
-            printf "%.2f\t%.2f\t%.2f\t%.1f\t%s\ticmp\n", sum/n, mn, jitter/(n-1), 100*(sent-got)/sent, s
-          }' <<< "$raw")" || parsed=""
-      fi
       if [ -z "$parsed" ] && command -v curl >/dev/null 2>&1; then
-        tlog=""
+        tlog=""; fails=0; tried=0
         for _ in 1 2 3 4 5 6; do
-          tc="$(curl -sS -o /dev/null --connect-timeout 2 --max-time 2 -w '%{time_connect}' "https://$host/" 2>/dev/null || true)"
-          tlog+="$tc"$'\n'
+          tried=$((tried + 1))
+          tc="$(curl -sS -o /dev/null --connect-timeout 2 --max-time 2 -w '%{time_namelookup} %{time_connect}' "https://$host/" 2>/dev/null || true)"
+          if awk 'NF==2 && $2+0 > $1+0 {exit 0} {exit 1}' <<< "$tc"; then
+            tlog+="$tc"$'\n'; fails=0
+          else
+            fails=$((fails + 1))
+            (( fails >= 2 )) && break
+          fi
         done
-        parsed="$(awk '
-          /^[0-9.]+$/ && $1+0 > 0 {
-            t=$1*1000
+        parsed="$(awk -v tried="$tried" '
+          NF==2 && $2+0 > $1+0 {
+            t=($2-$1)*1000
             if (n) jitter += (t>last ? t-last : last-t)
             if (!n || t<mn) mn=t
             last=t; sum+=t; n++
@@ -1405,7 +1458,7 @@ bench_quality() {
           }
           END {
             if (n<2) exit 1
-            printf "%.2f\t%.2f\t%.2f\t%.1f\t%s\ttcp\n", sum/n, mn, jitter/(n-1), 100*(6-n)/6, s
+            printf "%.2f\t%.2f\t%.2f\t%.1f\t%s\ttcp\n", sum/n, mn, jitter/(n-1), 100*(tried-n)/tried, s
           }' <<< "$tlog")" || parsed=""
       fi
       if [ -n "$parsed" ]; then
@@ -1465,28 +1518,24 @@ bench_quality() {
   # Фаза 2: многопоточный тест загрузки (4 потока HTTPS) + замер буферблоата под нагрузкой.
   local -a ok_dl=() ok_ul=() ok_err=()
   for ((k=0; k<replies; k++)); do ok_dl+=(""); ok_ul+=(""); ok_err+=(""); done
-  local bloat="" bloat_done=0 bloat_host="" bloat_idle="" bloat_pid="" t0 t1 s
+  local bloat="" bloat_done=0 bloat_host="" bloat_idle="" bloat_pid="" t0 t1 s dl_start=$SECONDS
   if command -v curl >/dev/null 2>&1; then
     for k in "${dl_order[@]}"; do
-      (( SECONDS - start >= 34 )) && break
+      (( SECONDS - dl_start >= 28 )) && break
       idx="${ok_idx[$k]}"
       IFS='|' read -r cc city tag host dl ul <<< "${mirrors[$idx]}"
       [ -n "$dl" ] || continue
       bloat_pid=""
       if (( ! bloat_done )) && [[ "${ok_meth[$k]}" == icmp ]]; then
         bloat_host="$host"; bloat_idle="${ok_avg[$k]}"
-        if ping -n -c 1 -i 0.2 -W 1 "$bloat_host" >/dev/null 2>&1; then
-          ping -n -c 14 -i 0.2 -W 1 "$bloat_host" > "$dir/bloat.ping" 2>&1 &
-        else
-          ping -n -c 4 -W 1 "$bloat_host" > "$dir/bloat.ping" 2>&1 &
-        fi
+        "${bloat_ping[@]}" "$bloat_host" > "$dir/bloat.ping" 2>&1 &
         bloat_pid=$!
       fi
       read -r t0 _ < /proc/uptime
       local -a pids=()
       for s in 1 2 3 4; do
         curl -sSL -o /dev/null --connect-timeout 2 --max-time 2.5 \
-          -w '%{http_code} %{size_download} %{time_starttransfer} %{time_total}\n' \
+          -w '%{http_code} %{size_download} %{time_starttransfer}\n' \
           "$dl" > "$dir/dl-$s" 2>/dev/null &
         pids+=($!)
       done
@@ -1510,7 +1559,7 @@ bench_quality() {
           if (tot >= 65536) {
             wall = t1 - t0
             eff = wall - mint
-            if (eff < 0.20) eff = (wall > 0.20 ? wall : 0.20)
+            if (eff < 0.05) eff = (wall > 0.05 ? wall : 0.05)
             printf "OK\t%.1f\n", (tot * 8.0) / (eff * 1000000.0)
           } else if (err) {
             printf "ERR\tHTTP %d\n", err
@@ -1520,7 +1569,6 @@ bench_quality() {
       if [[ "$res" == OK$'\t'* ]]; then
         ok_dl[$k]="${res#OK$'\t'}"
         if [ -n "$bloat_pid" ] && (( ! bloat_done )); then
-          bloat_done=1
           bloat="$(awk -v idle="$bloat_idle" '
             /bytes from/ && match($0, /time[=<][0-9.]+/) {
               sum += substr($0, RSTART+5, RLENGTH-5)+0; n++
@@ -1528,41 +1576,48 @@ bench_quality() {
             END {
               if (n>=2) { d = sum/n - idle; if (d<0) d=0; printf "%.1f", d }
             }' "$dir/bloat.ping" 2>/dev/null || true)"
+          [ -n "$bloat" ] && bloat_done=1
         fi
       elif [[ "$res" == ERR$'\t'* ]]; then
         ok_err[$k]="${res#ERR$'\t'}"
       fi
     done
 
-    # Фаза 3: многопоточный тест отдачи на Cloudflare (4 потока × 4 МиБ).
+    # Фаза 3: многопоточный тест отдачи на Cloudflare (4 потока × 16 МиБ, до 3.5 с).
     local cf_k=-1
     for ((k=0; k<replies; k++)); do
       idx="${ok_idx[$k]}"
       IFS='|' read -r cc city tag host dl ul <<< "${mirrors[$idx]}"
       if [[ -n "$ul" ]]; then cf_k=$k; break; fi
     done
-    if (( cf_k >= 0 && SECONDS - start < 46 )); then
+    if (( cf_k >= 0 && SECONDS - dl_start < 40 )); then
       idx="${ok_idx[$cf_k]}"
       IFS='|' read -r cc city tag host dl ul <<< "${mirrors[$idx]}"
-      if dd if=/dev/zero of="$dir/up.bin" bs=1M count=4 2>/dev/null; then
+      if dd if=/dev/zero of="$dir/up.bin" bs=1048576 count=16 2>/dev/null; then
         read -r t0 _ < /proc/uptime
+        local -a up_pids=()
         for s in 1 2 3 4; do
           curl -sS -o /dev/null --connect-timeout 2 --max-time 3.5 -X POST --data-binary "@$dir/up.bin" \
-            -w '%{http_code} %{size_upload} %{time_starttransfer} %{time_total}\n' \
+            -w '%{http_code} %{size_upload} %{time_appconnect} %{time_connect}\n' \
             "$ul" > "$dir/ul-$s" 2>/dev/null &
+          up_pids+=($!)
         done
-        wait
+        wait "${up_pids[@]}" 2>/dev/null || true
         read -r t1 _ < /proc/uptime
         res="$(cat "$dir"/ul-1 "$dir"/ul-2 "$dir"/ul-3 "$dir"/ul-4 2>/dev/null | awk -v t0="$t0" -v t1="$t1" '
           {
-            code=$1+0; bytes=$2+0
-            if (code>=200 && code<300 && bytes>0) tot += bytes
+            code=$1+0; bytes=$2+0; conn=($3+0 > 0 ? $3+0 : $4+0)
+            if (code>=200 && code<300 && bytes>0) {
+              tot += bytes
+              if (conn>0 && (!minc || conn<minc)) minc=conn
+            }
           }
           END {
             if (tot >= 65536) {
               wall = t1 - t0
-              if (wall < 0.20) wall = 0.20
-              printf "%.1f", (tot * 8.0) / (wall * 1000000.0)
+              eff = wall - minc
+              if (eff < 0.05) eff = (wall > 0.05 ? wall : 0.05)
+              printf "%.1f", (tot * 8.0) / (eff * 1000000.0)
             }
           }')"
         [ -n "$res" ] && ok_ul[$cf_k]="$res"
@@ -1825,13 +1880,10 @@ bench_quality() {
           bestRtt, bestCity, repJit, maxLoss, n, total)
       print "  " color((usedTcp ? "ICMP/TCP" : "ICMP 10 пак.") " · 4 потока HTTPS · разброс = отклонение от мин. RTT", dim)
     }'
+  local awk_rc=$?
   rm -rf -- "$dir"
+  (( awk_rc == 0 )) || return "$awk_rc"
   (( replies == total )) || return 3
-}
-
-run_yabs() {
-  local cmd="curl -fsSL https://yabs.sh > yabs.sh && $SUDO bash yabs.sh -4"
-  run_test "yabs" "$(test_field yabs title)" "$(test_field yabs tmo)" "$cmd"
 }
 
 run_test_by_id() {
@@ -1852,39 +1904,44 @@ run_test_by_id() {
     # ipregion включает цвета только если stdout — терминал. В логе его нет,
     # поэтому убираем проверку -t 1 прямо в скачиваемом скрипте (NO_COLOR работает).
     ipregion)
-      run_test "$id" "$title" "$tmo" "wget -qO- https://github.com/vernette/ipregion/raw/master/ipregion.sh > ipregion.sh && sed 's/-t 1 \&\& //' ipregion.sh | bash -s --"
+      run_test "$id" "$title" "$tmo" "wget -q -T 15 -O- https://github.com/vernette/ipregion/raw/master/ipregion.sh > ipregion.sh && sed 's/-t 1 \&\& //' ipregion.sh | bash -s --"
       grep -qF $'\033[' "$OUT/$id.txt" ||
         warn "В логе ipregion нет ANSI-цветов — замена '-t 1' могла перестать работать."
       ;;
-    dpi)         run_test "$id" "$title" "$tmo" "wget -qO- https://github.com/vernette/censorcheck/raw/master/censorcheck.sh > dpi.sh && bash dpi.sh --mode dpi" ;;
-    insta)       run_test "$id" "$title" "$tmo" "curl -fsSL https://bench.openode.xyz/checker_inst.sh > insta.sh && bash insta.sh" ;;
+    dpi)         run_test "$id" "$title" "$tmo" "wget -q -T 15 -O- https://github.com/vernette/censorcheck/raw/master/censorcheck.sh > dpi.sh && bash dpi.sh --mode dpi" ;;
+    insta)       run_test "$id" "$title" "$tmo" "curl -fsSL --connect-timeout 15 --max-time 60 https://bench.openode.xyz/checker_inst.sh > insta.sh && bash insta.sh" ;;
     speed-ru|speed-world)
       # bench.tlab.pw и speed.tlab.pw ищут Docker/LXC через grep по /proc/1/*
       # без 2>/dev/null (в контейнерах и без root в лог попадает Permission denied)
       # и вызывают clear без проверки TERM.
       local tlab_sed='s#(grep -qa (docker|lxc) /proc/1/cgroup|grep -qa container=lxc /proc/1/environ)(;|$)#\1 2>/dev/null\3#g'
       if [[ "$id" == speed-ru ]]; then
-        run_test "$id" "$title" "$tmo" "wget -qO- https://bench.tlab.pw > speed.sh && sed -E '$tlab_sed' speed.sh > speed.patched && TERM=xterm bash speed.patched"
+        run_test "$id" "$title" "$tmo" "wget -q -T 15 -O- https://bench.tlab.pw > speed.sh && sed -E '$tlab_sed' speed.sh > speed.patched && TERM=xterm bash speed.patched"
       else
         run_speed "$id" "$title" "$tmo" \
-          "wget -qO- https://bench.sh > speed.sh && TERM=xterm bash speed.sh" \
-          "wget -qO- https://speed.tlab.pw > speed.sh && sed -E '$tlab_sed' speed.sh > speed.patched && TERM=xterm bash speed.patched"
+          "wget -q -T 15 -O- https://bench.sh > speed.sh && TERM=xterm bash speed.sh" \
+          "wget -q -T 15 -O- https://speed.tlab.pw > speed.sh && sed -E '$tlab_sed' speed.sh > speed.patched && TERM=xterm bash speed.patched"
       fi
       ;;
-    yabs)        run_yabs ;;
+    yabs)
+      # Geekbench 4 не имеет Linux ARM64-сборки — передаём -4 только на x86_64.
+      local yabs_args=""
+      [[ "$(uname -m)" == x86_64 ]] && yabs_args="-4"
+      run_test "$id" "$title" "$tmo" "curl -fsSL --connect-timeout 15 --max-time 60 https://yabs.sh > yabs.sh && bash yabs.sh $yabs_args"
+      ;;
     geocheck)
       # GeoCheck отключает цвета при записи в файл. В контейнер его лаунчер
       # не передаёт переменные палитры, поэтому запускаем официальный бинарник.
       local palette='15;0'
       [[ "$THEME" == light ]] && palette='0;15'
       run_geocheck "$title" "$tmo" \
-        "curl -fsSL https://geocheck.ing > geo.sh && CLICOLOR_FORCE=1 COLORTERM=truecolor COLORFGBG='$palette' sh geo.sh --runtime binary"
+        "curl -fsSL --connect-timeout 15 --max-time 60 https://geocheck.ing > geo.sh && CLICOLOR_FORCE=1 COLORTERM=truecolor COLORFGBG='$palette' sh geo.sh --runtime binary"
       ;;
     sysbench)    run_test "$id" "$title" "$tmo" "LC_ALL=C sysbench cpu --threads=1 run" ;;
     steal)       run_test "$id" "$title" "$tmo" "THEME='$THEME'; $(declare -f bench_steal); bench_steal" ;;
     ram)         run_test "$id" "$title" "$tmo" "THEME='$THEME'; $(declare -f bench_ram); bench_ram" ;;
     net-quality) run_test "$id" "$title" "$tmo" "THEME='$THEME'; $(declare -f bench_quality); bench_quality" ;;
-    rkn)         run_test "$id" "$title" "$tmo" "wget -qO- https://censorcheck.tlab.pw > censorcheck.sh && TERM=xterm bash censorcheck.sh" ;;
+    rkn)         run_test "$id" "$title" "$tmo" "wget -q -T 15 -O- https://censorcheck.tlab.pw > censorcheck.sh && TERM=xterm bash censorcheck.sh" ;;
     *) warn "Неизвестный тест: $id" ;;
   esac
 }
@@ -1905,7 +1962,7 @@ select_tests() {
   for id in "${ids[@]}"; do
     if [ -n "$SKIP" ] && [[ ",$SKIP," == *",$id,"* ]]; then continue; fi
     # без дублей: повтор в --only ломает пары «лог/PNG» и очистку отчёта
-    [[ " ${result[*]} " == *" $id "* ]] || result+=("$id")
+    [[ " ${result[*]:-} " == *" $id "* ]] || result+=("$id")
   done
   SELECTED=(${result[@]+"${result[@]}"})
 }
@@ -1939,7 +1996,11 @@ render_image() {
   local input="$1" output="$2" available
   [ -x "$RENDER_BIN" ] || return 1
   if [ "$(uname -s)" = Linux ]; then
-    available="$(awk '$1 == "MemAvailable:" { print $2; exit }' /proc/meminfo 2>/dev/null)"
+    available="$(awk '
+      $1 == "MemAvailable:" { avail=$2; have=1; exit }
+      $1 == "MemFree:" || $1 == "Buffers:" || $1 == "Cached:" { fallback+=$2 }
+      END { if (have) print avail; else if (fallback) print fallback }
+    ' /proc/meminfo 2>/dev/null)"
     if [[ ! "$available" =~ ^[0-9]+$ ]] || (( available < 65536 )); then
       printf '%s\n' 'Мало доступной памяти для рендера или её не удалось определить.' >&2
       return 75
@@ -1991,12 +2052,12 @@ render_pngs() {
 collect_results() {
   local r id st duration
   TEST_STATUSES=()
-  for r in "${RESULTS[@]}"; do
+  for r in ${RESULTS[@]+"${RESULTS[@]}"}; do
     IFS='|' read -r id st duration <<< "$r"
     TEST_STATUSES[${id%-fallback}]="$st"
   done
   TESTS_OK=0
-  for st in "${TEST_STATUSES[@]}"; do
+  for st in ${TEST_STATUSES[@]+"${TEST_STATUSES[@]}"}; do
     if [[ "$st" == OK ]]; then TESTS_OK=$((TESTS_OK+1)); fi
   done
 }
@@ -2162,13 +2223,13 @@ write_verdict() {
       ram[rv[1]] = rv[2] + 0
     }
     src=="net-quality" {
-      if ($0 ~ /(Загрузка|ЗАГРУЗКА)/ && match($0, /[0-9.]+ Мбит\/с/)) {
+      if ($0 ~ /ЗАГРУЗКА/ && match($0, /[0-9.]+ Мбит\/с/)) {
         x = substr($0, RSTART, RLENGTH)+0; if (x > nqDown) nqDown = x
       }
-      if ($0 ~ /(Отдача|ОТДАЧА)/ && match($0, /[0-9.]+ Мбит\/с/)) {
+      if ($0 ~ /ОТДАЧА/ && match($0, /[0-9.]+ Мбит\/с/)) {
         x = substr($0, RSTART, RLENGTH)+0; if (x > nqUp) nqUp = x
       }
-      if ($0 ~ /(Буферблоат|БУФЕРБЛОАТ)/ && match($0, /\+[0-9.]+ мс/)) {
+      if ($0 ~ /БУФЕРБЛОАТ/ && match($0, /\+[0-9.]+ мс/)) {
         bloat = substr($0, RSTART+1, RLENGTH-1)+0; haveBloat = 1
       }
       if (match($0, /Мин\. RTT [0-9.]+ мс \([^)]+\) · джиттер [0-9.]+ мс · потери [0-9.]+%/)) {
@@ -2181,11 +2242,6 @@ write_verdict() {
           tmp = substr(line0, RSTART, RLENGTH); sub(/^.* /, "", tmp); split(tmp, pv, "/")
           probes = pv[1]+0; probesTot = pv[2]+0
         } else { probes = 1; probesTot = 1 }
-      } else if ($2=="RTT" && $5=="jitter" && $8=="loss") {
-        if (!probes || $3+0<rtt) { city=$1; rtt=$3+0 }
-        if ($6+0>jitter) jitter=$6+0
-        if ($9+0>loss) loss=$9+0
-        probes++; probesTot = 3
       }
     }
     src=="yabs" {
@@ -2201,7 +2257,7 @@ write_verdict() {
       if (oneM && ($1=="Read" || $1=="Write") && match(v[3], /[0-9.]+ [KMG]B\/s/)) {
         seq[$1] = substr(v[3], RSTART, RLENGTH)
       }
-      if ($1=="Geekbench" && $2~/^[4567]$/) gb=$2
+      if ($1=="Geekbench" && $2~/^[456]$/) gb=$2
       if (gb && $2=="Core" && $4~/^[0-9]+$/) core[$1]=$4
       if (v[3]~/[KMG]bits\/sec/ && v[4]~/[KMG]bits\/sec/ && min(rate(v[3]), rate(v[4]))>speed) {
         up=rate(v[3]); down=rate(v[4]); speed=min(up, down)
@@ -2228,14 +2284,15 @@ write_verdict() {
             bad++
             if (serviceFile==FILENAME && ns==NF && services[i]~/^[a-zA-Z0-9+]+$/) {
               sn = services[i]
-              if (!seenBlk[sn]) {
-                seenBlk[sn] = 1
-                if ($i=="Block") {
+              if ($i=="Block") {
+                if (!seenBlk[sn]) {
+                  seenBlk[sn] = 1
                   blkList = blkList (blkList ? ", " : "") sn
                   if (!blocked) blocked = sn ": блокировка (IPv" substr(src, length(src)) ")"
-                } else {
-                  limList = limList (limList ? ", " : "") sn
                 }
+              } else if (!seenLim[sn]) {
+                seenLim[sn] = 1
+                limList = limList (limList ? ", " : "") sn
               }
             }
           }
@@ -2272,6 +2329,7 @@ write_verdict() {
       if (core["Single"]) {
         cp = cp (cp ? sep : "") "GB" gb " " core["Single"] " / " (core["Multi"] ? core["Multi"] : "—")
         if (!cpu && gb==6) cpu = high(core["Single"], 3000, 2200, 1500, 1000, 500)
+        if (!cpu && gb==5) cpu = high(core["Single"], 2200, 1600, 1100, 700, 350)
         if (!cpu && gb==4) cpu = high(core["Single"], 7000, 5500, 4000, 2500, 1200)
       }
       if (haveSteal) {
@@ -2355,9 +2413,11 @@ write_verdict() {
         if (blkList != "") ix2 = "блокировки: " blkList (limList ? " · ограничено: " limList : "")
         else if (limList != "") ix2 = "ограничения: " limList
         if (blocked) addNeg(blocked)
-        else if (dnsbl > 1) addNeg(sprintf("DNSBL: %d", dnsbl))
-        else if (ip >= 5) addPos(sprintf("Чистый IP (%d/%d %s)", passed, checks, source))
-        else if (ip <= 3) addNeg(sprintf("%s: %d/%d проверок", source, passed, checks))
+        if (dnsbl > 1) addNeg(sprintf("DNSBL: %d", dnsbl))
+        if (!blocked && dnsbl <= 1) {
+          if (ip >= 5) addPos(sprintf("Чистый IP (%d/%d %s)", passed, checks, source))
+          else if (ip <= 3) addNeg(sprintf("%s: %d/%d проверок", source, passed, checks))
+        }
       }
       if (haveRkn && rknTot > 0 && rknBlk > 0) addNeg(sprintf("РКН: %d блок из %d", rknBlk, rknTot))
 
@@ -2473,10 +2533,10 @@ make_verdict() {
   collect_results
   write_verdict > "$OUT/summary.txt" || die "Не удалось записать сводку."
   REPORT_LOGS=(summary.txt "${REPORT_LOGS[@]}")
-  local -a previous=("${REPORT_IMAGES[@]}")
+  local -a previous=(${REPORT_IMAGES[@]+"${REPORT_IMAGES[@]}"})
   REPORT_IMAGES=()
   render_pngs summary.txt
-  REPORT_IMAGES+=("${previous[@]}")
+  REPORT_IMAGES+=(${previous[@]+"${previous[@]}"})
   info "Успешно: $TESTS_OK/${#SELECTED[@]} · время тестов: $(format_duration "$TESTS_ELAPSED")"
 }
 
@@ -2519,21 +2579,46 @@ make_zip() {
     warn "Нет PNG для архива. Исходники оставлены в $OUT."
     return 1
   fi
-  local dir="${OUT%/*}" archive="$OUT/.images.zip" name=report.zip n=1 file entries expected
+  local dir="${OUT%/*}" tmp_dir="" archive="" name=report.zip n=1 file entries expected ln_t=0
+  # Собираем временный архив в $dir (та же ФС, без EXDEV при --workdir на другом диске).
+  tmp_dir="$(mktemp -d "$dir/.scriptest-zip-XXXXXX" 2>/dev/null || mktemp -d "$OUT/.scriptest-zip-XXXXXX")" ||
+    { warn "Не удалось создать временную папку для ZIP. Отчёт остался в $OUT."; return 1; }
+  archive="$tmp_dir/images.zip"
   # Сначала проверяем ZIP, затем публикуем без перезаписи даже при параллельных запусках.
-  ( cd -- "$OUT" && zip -q -T "$archive" "${REPORT_IMAGES[@]}" ) &&
-    entries="$(unzip -Z1 "$archive")" &&
-    [[ "$entries" == "$(printf '%s\n' "${REPORT_IMAGES[@]}")" ]] ||
-    { warn "Не удалось собрать и проверить ZIP. Отчёт остался в $OUT."; return 1; }
-  # -T не позволяет ln положить .images.zip внутрь каталога report.zip.
-  while ! ln -T "$archive" "$dir/$name" 2>/dev/null; do
-    if [[ ! -e "$dir/$name" && ! -L "$dir/$name" ]]; then
-      warn "Не удалось сохранить $dir/$name. Архив: $archive"; return 1
+  if ! ( cd -- "$OUT" && zip -q -T "$archive" "${REPORT_IMAGES[@]}" ); then
+    rm -rf -- "$tmp_dir"
+    warn "Не удалось собрать и проверить ZIP. Отчёт остался в $OUT."
+    return 1
+  fi
+  if ! entries="$(unzip -Z1 "$archive" 2>/dev/null)"; then
+    entries="$(unzip -l "$archive" 2>/dev/null | awk 'NR>3 { if (/^[[:space:]]*---/) exit; if ($1 ~ /^[0-9]+$/ && NF >= 4) print $NF }')"
+  fi
+  if [[ "$entries" != "$(printf '%s\n' "${REPORT_IMAGES[@]}")" ]]; then
+    rm -rf -- "$tmp_dir"
+    warn "Не удалось собрать и проверить ZIP. Отчёт остался в $OUT."
+    return 1
+  fi
+  if ln -T "$archive" "$tmp_dir/.ln-test" 2>/dev/null; then rm -f -- "$tmp_dir/.ln-test"; ln_t=1; fi
+  while :; do
+    if (( ln_t )); then
+      ln -T "$archive" "$dir/$name" 2>/dev/null && break
+      if [[ ! -e "$dir/$name" && ! -L "$dir/$name" ]]; then
+        rm -rf -- "$tmp_dir"; warn "Не удалось сохранить $dir/$name. Отчёт остался в $OUT."; return 1
+      fi
+    else
+      if [[ ! -e "$dir/$name" && ! -L "$dir/$name" ]]; then
+        ln "$archive" "$dir/$name" 2>/dev/null && break
+        if [[ ! -e "$dir/$name" && ! -L "$dir/$name" ]]; then
+          rm -rf -- "$tmp_dir"; warn "Не удалось сохранить $dir/$name. Отчёт остался в $OUT."; return 1
+        fi
+      fi
     fi
     n=$((n+1)); name="report-$n.zip"
   done
-  [[ -f "$dir/$name" && ! -L "$dir/$name" && "$archive" -ef "$dir/$name" ]] || return 1
-  rm -f -- "$archive" || return 1
+  if [[ ! -f "$dir/$name" || -L "$dir/$name" || ! "$archive" -ef "$dir/$name" ]]; then
+    rm -rf -- "$tmp_dir"; return 1
+  fi
+  rm -rf -- "$tmp_dir" || return 1
   archive="$dir/$name"
   LAST_ARCHIVE="$archive"
   ok "Архив: $archive"
@@ -2767,7 +2852,11 @@ main() {
   local bbr_offered=0
   choose_tests
   detect_pkg
+  # Прогреваем кэши в родительской оболочке, чтобы подоболочки не перепроверяли их каждый раз.
+  timeout_has_k || true; timeout_has_fg || true; stdbuf_ok || true
   trap cleanup_renderer EXIT
+  trap 'cleanup_renderer; exit 130' INT
+  trap 'cleanup_renderer; exit 143' TERM
 
   while true; do
     local dep_rc=0

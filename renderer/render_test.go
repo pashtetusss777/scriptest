@@ -162,4 +162,34 @@ func TestRendererAcceptsMaxRowsAndScales(t *testing.T) {
 			t.Fatalf("newRenderer(scale=%d, cols=%d): %v", scale, wideCols, err)
 		}
 	}
+	// Бомба из 1500 широких строк на scale=2 превышает maxPixels и должна отклоняться.
+	var bomb strings.Builder
+	row := "│" + strings.Repeat("x", tableColumns-1) + "\n"
+	for range maxRows {
+		bomb.WriteString(row)
+	}
+	bombRows, bombCols, err := layout(strings.NewReader(bomb.String()), themes["dark"], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newRenderer(themes["dark"], bombRows, bombCols, 2, "0.5.0"); err == nil {
+		t.Fatal("огромное полотно (>maxPixels) не отклонено")
+	}
+}
+
+func TestGlyphCacheSharesNotdef(t *testing.T) {
+	g, err := newGlyphs(22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Неизвестные руны не должны раздувать map-кэш копиями .notdef.
+	before := len(g.cache)
+	a := g.glyph(0xE100)
+	b := g.glyph(0xE101)
+	if len(g.cache) != before {
+		t.Fatalf("кэш вырос на неизвестных рунах: было %d, стало %d", before, len(g.cache))
+	}
+	if a.mask != b.mask {
+		t.Fatal("неизвестные руны не переиспользуют общую маску .notdef")
+	}
 }

@@ -47,13 +47,27 @@ func indexed(n int, palette [16]color.RGBA) color.RGBA {
 func (s *style) sgr(params string, t theme) {
 	var values [32]int
 	n := 0
-	for _, field := range strings.Split(params, ";") {
-		v, err := strconv.Atoi(field)
-		if n == len(values) || (field != "" && err != nil) || v < 0 || v > 255 {
-			return
+	for rest := params; n < len(values); {
+		field := rest
+		more := false
+		if idx := strings.IndexByte(rest, ';'); idx >= 0 {
+			field = rest[:idx]
+			rest = rest[idx+1:]
+			more = true
 		}
-		values[n] = v
+		if field == "" {
+			values[n] = 0
+		} else {
+			v, err := strconv.Atoi(field)
+			if err != nil || v < 0 || v > 255 {
+				break
+			}
+			values[n] = v
+		}
 		n++
+		if !more {
+			break
+		}
 	}
 	for i := 0; i < n; i++ {
 		v := values[i]
@@ -105,12 +119,18 @@ func (s *style) sgr(params string, t theme) {
 	}
 }
 
+func isZeroWidth(ch rune) bool {
+	return (ch >= 0x80 && ch <= 0x9f) ||
+		ch == 0xfe0e || ch == 0xfe0f || ch == 0xfeff ||
+		(ch >= 0x200b && ch <= 0x200d)
+}
+
 // layout разбирает лог в строки ячеек, переносит длинные строки по видимым
 // символам и сохраняет активный цвет на переносе.
 func layout(r io.Reader, t theme, version string) ([][]cell, int, error) {
 	input := &io.LimitedReader{R: r, N: maxInput + 1}
 	scanner := bufio.NewScanner(input)
-	scanner.Buffer(nil, 1<<20)
+	scanner.Buffer(make([]byte, 0, 64<<10), maxInput+1)
 	var rows [][]cell
 	width := 0
 	s := style{fg: t.text}
@@ -135,13 +155,13 @@ func layout(r io.Reader, t theme, version string) ([][]cell, int, error) {
 			repeat := 1
 			if ch == '\t' {
 				ch, repeat = ' ', 4-len(rows[len(rows)-1])%4
-			} else if ch < ' ' || ch == 0x7f {
+			} else if ch < ' ' || ch == 0x7f || isZeroWidth(ch) {
 				continue
 			}
-			// Широкие таблицы GeoCheck: правая рамка должна остаться в той же строке.
+			// Широкие таблицы (GeoCheck и др.): правая рамка должна остаться в той же строке.
 			if start && ch != ' ' {
 				start = false
-				if strings.ContainsRune("╭╰┌└├│", ch) {
+				if strings.ContainsRune("╭╰┌└├│╔╚╠║┏┗┣┃", ch) {
 					limit = tableColumns
 				}
 			}
@@ -193,15 +213,26 @@ func skipEscape(line string, s *style, t theme) string {
 			s.sgr(line[2:j], t)
 		}
 		return line[j+1:]
-	case ']':
-		// OSC ... BEL или ST
+	case ']', 'P', 'X', '^', '_':
+		// OSC / DCS / SOS / PM / APC: до BEL (для OSC) или ST (ESC \).
 		for j := 2; j < len(line); j++ {
-			if line[j] == 0x07 {
+			if line[1] == ']' && line[j] == 0x07 {
 				return line[j+1:]
 			}
 			if line[j] == 0x1b && j+1 < len(line) && line[j+1] == '\\' {
 				return line[j+2:]
 			}
+		}
+		return ""
+	}
+	// Последовательности nF (например ESC ( B из tput sgr0): промежуточные 0x20..0x2F + финальный байт.
+	if line[1] >= 0x20 && line[1] <= 0x2f {
+		j := 2
+		for j < len(line) && line[j] >= 0x20 && line[j] <= 0x2f {
+			j++
+		}
+		if j < len(line) {
+			return line[j+1:]
 		}
 		return ""
 	}

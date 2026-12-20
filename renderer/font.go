@@ -43,6 +43,10 @@ type glyphs struct {
 	face     font.Face
 	ascent   fixed.Int26_6
 	spaceAdv fixed.Int26_6
+	ascii    [128]glyph
+	hasASCII [128]bool
+	notdef   glyph
+	hasND    bool
 	cache    map[rune]glyph
 }
 
@@ -63,10 +67,7 @@ func newGlyphs(size float64) (*glyphs, error) {
 	return g, nil
 }
 
-func (g *glyphs) glyph(r rune) glyph {
-	if gl, ok := g.cache[r]; ok {
-		return gl
-	}
+func (g *glyphs) rasterize(r rune) (glyph, bool) {
 	dr, mask, maskp, adv, ok := g.face.Glyph(fixed.Point26_6{}, r)
 	gl := glyph{adv: adv}
 	if !ok {
@@ -80,10 +81,40 @@ func (g *glyphs) glyph(r rune) glyph {
 		gl.offX = dr.Min.X
 		gl.offY = dr.Min.Y
 	}
+	return gl, ok
+}
+
+func (g *glyphs) glyph(r rune) glyph {
+	if r >= 0 && r < 128 {
+		if g.hasASCII[r] {
+			return g.ascii[r]
+		}
+		gl, ok := g.rasterize(r)
+		if !ok {
+			gl = g.missing()
+		}
+		g.ascii[r] = gl
+		g.hasASCII[r] = true
+		return gl
+	}
+	if gl, ok := g.cache[r]; ok {
+		return gl
+	}
+	gl, ok := g.rasterize(r)
+	if !ok {
+		// Неизвестные руны делят один экземпляр .notdef, чтобы чужой лог не съел память.
+		return g.missing()
+	}
 	g.cache[r] = gl
 	return gl
 }
 
-func (g *glyphs) advance() fixed.Int26_6 {
-	return g.spaceAdv
+func (g *glyphs) missing() glyph {
+	if !g.hasND {
+		gl, _ := g.rasterize(0)
+		gl.adv = g.spaceAdv
+		g.notdef = gl
+		g.hasND = true
+	}
+	return g.notdef
 }

@@ -73,12 +73,24 @@ func TestLayoutKeepsColorAcrossWrap(t *testing.T) {
 
 func TestLayoutDropsControlSequences(t *testing.T) {
 	dark := themes["dark"]
-	rows, cols, err := layout(strings.NewReader("\x1b[2K\x1b[1Aab\x1b]0;title\x07c\n"), dark, "")
+	rows, cols, err := layout(strings.NewReader("\x1b[2K\x1b[1Aab\x1b]0;title\x07\x1b(B\x1bPignored\x1b\\c\ufe0f\u0085\n"), dark, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cols != 3 || string([]rune{rows[0][0].char, rows[0][1].char, rows[0][2].char}) != "abc" {
 		t.Fatalf("управляющие последовательности остались в тексте: cols=%d", cols)
+	}
+}
+
+func TestLayoutSGRPartialAndLongParams(t *testing.T) {
+	dark := themes["dark"]
+	// Ведущий сброс 0 должен применяться даже если дальше встретится неизвестный код.
+	rows, _, err := layout(strings.NewReader("\x1b[31mR\x1b[0;999mN\x1b["+strings.Repeat("0;", 100)+"32mG\n"), dark, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows[0][0].fg != dark.palette[1] || rows[0][1].fg != dark.text {
+		t.Fatalf("ведущий сброс SGR не сработал: %+v %+v", rows[0][0], rows[0][1])
 	}
 }
 

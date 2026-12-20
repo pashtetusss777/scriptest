@@ -7,18 +7,25 @@ on:
     inputs:
       tag:
         description: Тег релиза
-        default: renderer-v6
+        default: renderer-v7
         required: true
 
-permissions:
-  contents: write
+concurrency:
+  group: renderer-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions: {}
 
 jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || '' }}
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.12'
