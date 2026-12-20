@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.5.1"
+VERSION="0.5.2"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -1311,7 +1311,7 @@ bench_steal() {
       scale = (peak > 45 ? 100 : peak > 14 ? 50 : 15)
 
       # Фирменная безрамочная шапка scriptest.
-      hdrL = c("SCRIPTEST", acc) " " c("//", dim) " " c("CPU STEAL", hi)
+      hdrL = c("[scriptest]", acc) " " c("//", dim) " " c("CPU STEAL", hi)
       hdrR = c("ОЦЕНКА ", dim) c(letter[g], "1;" ink[g]) "  " pips(g)
       gap = W - vislen(hdrL) - vislen(hdrR); if (gap < 2) gap = 2
       print "  " hdrL rep(" ", gap) hdrR
@@ -1416,7 +1416,7 @@ bench_ram() {
       }
       mx = (rr > ww ? rr : ww)
       if (mx < 10000) mx = 10000
-      print "  " c("SCRIPTEST", acc) " " c("//", dim) " " c("ПАМЯТЬ RAM", hi) rep(" ", 29) c("1 ПОТОК · 32 МиБ", dim)
+      print "  " c("[scriptest]", acc) " " c("//", dim) " " c("ПАМЯТЬ RAM", hi) rep(" ", 27) c("1 ПОТОК · 32 МиБ", dim)
       print "  " c(rep("━", 14), acc) c(rep("─", 54), rule)
       print ""
       printf "  %s  %-6s  %s   %s\n", c("▍", rC), "read",  c(sprintf("%9.2f MiB/s", rr), hi), bar(rr, mx, r1,g1,b1, r2,g2,b2)
@@ -1839,7 +1839,7 @@ bench_quality() {
       }
 
       # Фирменная безрамочная шапка scriptest.
-      hdrL = color("SCRIPTEST", acc) " " color("//", dim) " " color("КАЧЕСТВО СЕТИ", htitle)
+      hdrL = color("[scriptest]", acc) " " color("//", dim) " " color("КАЧЕСТВО СЕТИ", htitle)
       hdrR = color("ОЦЕНКА ", dim) color((netG ? letter[netG] : "—"), "1;" ink[netG]) "  " pips(netG)
       gap = W - vislen(hdrL) - vislen(hdrR)
       if (gap < 2) gap = 2
@@ -2495,7 +2495,7 @@ write_verdict() {
       else subLine = "Недостаточно данных для итогового балла"
 
       # --- Шапка scriptest (без внешней обводки) ---
-      hdrL = color("SCRIPTEST", acc) " " color("//", dim) " " color("ИТОГ ПРОВЕРКИ", htitle)
+      hdrL = color("[scriptest]", acc) " " color("//", dim) " " color("ИТОГ ПРОВЕРКИ", htitle)
       hdrR = color("успешно " done " · " elapsed, dim)
       gap = W - vislen(hdrL) - vislen(hdrR)
       if (gap < 2) gap = 2
