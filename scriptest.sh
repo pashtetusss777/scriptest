@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.5.6"
+VERSION="0.5.7"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -95,8 +95,7 @@ MAKE_PNG=1
 MAKE_ZIP=1
 STRICT=0
 QUICK_TESTS="sysbench,steal,ram,net-quality"
-TELEGRAM_TESTS="sysbench,ipcheck,ipregion,speed-ru,speed-world,steal,rkn"
-ASK_BBR=0
+TELEGRAM_TESTS="sysbench,ipcheck,ipregion,speed-ru,speed-world,steal,rkn,disk"
 TEST_NO=0
 TEST_TOTAL=0
 ONLY=""                # список id через запятую
@@ -128,6 +127,7 @@ TESTS=(
   "ram|RAM — чтение и запись памяти|30"
   "net-quality|Network Quality — скорость, пинг, джиттер и потери|120"
   "rkn|censorcheck.tlab.pw — проверка блокировок РКН и ТСПУ|300"
+  "disk|Disk — скорость чтения и записи, 4K IOPS|120"
 )
 
 # test_field <id> title|tmo — достать поле теста из TESTS
@@ -156,7 +156,7 @@ scriptest v$VERSION — мульти-тест VPS / VDS / Dedicated
   scriptest.sh [опции]
 
 Опции:
-  -a, --all              все основные тесты без быстрых (в терминале спросит про BBR)
+  -a, --all              все основные тесты без быстрых
   -f, --quick            быстрая проверка: $QUICK_TESTS
       --telegram         Telegram-тесты: $TELEGRAM_TESTS
   -o, --only <ids>       только выбранные тесты (через запятую), например: --only sysbench,yabs
@@ -171,6 +171,8 @@ scriptest v$VERSION — мульти-тест VPS / VDS / Dedicated
       --banner           показать баннер и выйти
   -h, --help             эта справка
   -v, --version          версия
+
+В терминале перед первым прогоном скрипт предложит включить BBR, если он ещё не активен.
 EOF
 }
 
@@ -539,6 +541,7 @@ install_deps() {
   for id in "${SELECTED[@]}"; do
     case "$id" in
       sysbench|ram) command -v sysbench >/dev/null || need_sysbench=1 ;;
+      disk) commands+=(fio) ;;
       net-quality) commands+=(ping) ;;
       geocheck) commands+=(tar) ;;
       rkn) commands+=(wget nslookup nc openssl python3 ss) ;;
@@ -1527,6 +1530,41 @@ bench_ram() {
     }'
 }
 
+bench_disk() {
+  export LC_ALL=C
+  # run_job удаляет рабочую папку вместе с файлом, в том числе при прерывании.
+  if ! df -Pk . | awk 'NR==2 {ok=($4 >= 524288)} END {exit !ok}'; then
+    echo 'Для теста диска нужно минимум 512 МиБ свободного места в папке отчёта.'
+    return 1
+  fi
+  fio --output-format=terse --terse-version=3 --filename=disk.bin --size=256M \
+    --ioengine=libaio --direct=1 --iodepth=32 \
+    --name=seqwrite --rw=write --bs=1M --end_fsync=1 \
+    --name=seqread --stonewall --rw=read --bs=1M \
+    --name=mixed --stonewall --rw=randrw --rwmixread=50 --bs=4k --runtime=5 --time_based |
+    awk -F';' -v theme="${THEME:-dark}" '
+      # fio terse v3: KiB/s и IOPS чтения — поля 7/8, записи — 48/49.
+      $1==3 && $5==0 {
+        if ($3=="seqwrite") w=$48/1024
+        if ($3=="seqread") r=$7/1024
+        if ($3=="mixed") { ri=$8+0; wi=$49+0 }
+      }
+      END {
+        if (r<=0 || w<=0 || ri<=0 || wi<=0) {
+          print "fio не вернул все результаты. Проверьте поддержку прямого ввода-вывода (O_DIRECT)."
+          exit 1
+        }
+        light=(theme=="light")
+        acc=light?"73;86;177":"147;169;255"
+        rc=light?"14;116;144":"78;210;228"
+        wc=light?"109;40;217":"186;148;255"
+        printf "  \033[1;38;2;%sm[scriptest]\033[0m // ДИСК                 fio · Direct I/O · QD32\n\n", acc
+        print  "              Последовательно, 1 МиБ     Случайно, 4 КиБ · 50/50"
+        printf "  \033[38;2;%sm▍ read \033[0m       %10.2f MiB/s              %9d IOPS\n", rc, r, ri
+        printf "  \033[38;2;%sm▍ write\033[0m       %10.2f MiB/s              %9d IOPS\n", wc, w, wi
+      }'
+}
+
 bench_quality() {
   export LC_ALL=C
   local theme="${THEME:-dark}" start=$SECONDS dir total replies=0 i idx
@@ -2045,6 +2083,7 @@ run_test_by_id() {
   tmo="$(test_field "$id" tmo)"
   case "$id" in
     sysbench|ram) required=sysbench ;;
+    disk) required=fio ;;
     net-quality) required=ping ;;
   esac
   if [[ -n "$required" ]] && ! command -v "$required" >/dev/null; then
@@ -2093,6 +2132,7 @@ run_test_by_id() {
     sysbench)    run_test "$id" "$title" "$tmo" "LC_ALL=C sysbench cpu --threads=1 run" ;;
     steal)       run_test "$id" "$title" "$tmo" "THEME='$THEME'; $(declare -f bench_steal); bench_steal" ;;
     ram)         run_test "$id" "$title" "$tmo" "THEME='$THEME'; $(declare -f bench_ram); bench_ram" ;;
+    disk)        run_test "$id" "$title" "$tmo" "THEME='$THEME'; $(declare -f bench_disk); bench_disk" ;;
     net-quality) run_test "$id" "$title" "$tmo" "THEME='$THEME'; $(declare -f bench_quality); bench_quality" ;;
     rkn)         run_test "$id" "$title" "$tmo" "curl -fsSL --connect-timeout 15 --max-time 60 https://censorcheck.tlab.pw > censorcheck.sh && TERM=xterm bash censorcheck.sh" ;;
     *) warn "Неизвестный тест: $id" ;;
@@ -2107,6 +2147,7 @@ select_tests() {
   else
     for t in "${TESTS[@]}"; do
       id="${t%%|*}"
+      [[ "$id" == disk ]] && continue  # В основном наборе диск уже проверяет YABS.
       [[ ",$QUICK_TESTS," == *",$id,"* ]] || ids+=("$id")
     done
   fi
@@ -2396,6 +2437,11 @@ write_verdict() {
           probes = pv[1]+0; probesTot = pv[2]+0
         } else { probes = 1; probesTot = 1 }
       }
+    }
+    src=="disk" && ($2=="read" || $2=="write") && $4=="MiB/s" && $6=="IOPS" {
+      op=($2=="read" ? "Read" : "Write")
+      seq[op]=$3 " " $4
+      io[op]=$5+0
     }
     src=="yabs" {
       split($0, v, /\|/)
@@ -2899,8 +2945,8 @@ confirm() {
 }
 
 offer_bbr() {
-  if [ "$(sysctl_read net.ipv4.tcp_congestion_control)" = bbr ] && [ -f "$BBR_CONF" ]; then
-    info "BBR уже включён и сохранён после перезагрузки."
+  if [ "$(sysctl_read net.ipv4.tcp_congestion_control)" = bbr ]; then
+    info "BBR уже включён."
   elif confirm "Включить BBR + Cake навсегда (сохранится после перезагрузки)?"; then
     enable_bbr || warn "Продолжаю тесты без изменения алгоритма TCP."
   fi
@@ -2971,7 +3017,7 @@ menu() {
     printf '  %b a)%b %sВсе основные тесты: 2–9, 13%s\n' \
       "${C_OK}${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
     printf '  %b f)%b Быстрые тесты: 1, 10, 11, 12\n' "$C_OK" "$C_RESET"
-    printf '  %b t)%b Telegram-тесты: 1, 2, 3, 6, 7, 10, 13 (РКН)\n' "$C_OK" "$C_RESET"
+    printf '  %b t)%b Telegram-тесты: 1, 2, 3, 6, 7, 10, 13 (РКН), 14 (диск)\n' "$C_OK" "$C_RESET"
     local screenshots="Скриншоты и ZIP" state="ВЫКЛ" state_color="$C_ERR"
     (( MAKE_ZIP )) || screenshots="Скриншоты (без ZIP)"
     if (( MAKE_PNG )); then state="ВКЛ"; state_color="$C_OK"; fi
@@ -3008,7 +3054,6 @@ menu() {
       a|A)
         if confirm_all; then
           select_tests
-          ASK_BBR=1
           return
         fi
         ;;
@@ -3043,7 +3088,6 @@ confirm_all() {
 choose_tests() {
   if [ -n "$ONLY" ]; then
     select_tests
-    if [ "$ONLY" = "__all__" ] && [ -t 0 ]; then ASK_BBR=1; fi
   else
     SELECTED=()
     menu || die "Нет ввода. Укажи --all или --only <id>."
@@ -3087,12 +3131,18 @@ main() {
     fi
   fi
 
-  local bbr_offered=0
   choose_tests
   detect_pkg
   trap cleanup_all EXIT
   trap 'cleanup_all; exit 130' INT
   trap 'cleanup_all; exit 143' TERM
+
+  if [ -t 0 ]; then
+    offer_bbr
+  elif [[ $- == *s* && -t 1 ]] && ( exec </dev/tty ) 2>/dev/null; then
+    # При curl | bash -s -- ... stdin занят кодом скрипта.
+    offer_bbr </dev/tty
+  fi
 
   while true; do
     local dep_rc=0
@@ -3104,11 +3154,6 @@ main() {
     [[ "$STDBUF_OK" == 1 ]] || STDBUF_OK=""
     timeout_has_k || true; timeout_has_fg || true; stdbuf_ok || true
     umask 077
-    if (( ASK_BBR && ! bbr_offered )); then
-      offer_bbr
-      bbr_offered=1
-      ASK_BBR=0   # BBR спрашиваем один раз за сессию, а не перед каждым кругом
-    fi
     RESULTS=()
     TESTS_ELAPSED=0
     RUN_ELAPSED=""

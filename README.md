@@ -30,17 +30,19 @@ In the menu, enter test numbers separated by commas (e.g. `1,10,12`) or choose a
 |---|---|---|
 | `a` | `--all` | Core benchmark suite (tests 2-9 and 13, excluding quick tests) |
 | `f` | `--quick` | Fast check: `sysbench`, `steal`, `ram`, `net-quality` (~30 sec) |
-| `t` | `--telegram` | Telegram-oriented suite: `1, 2, 3, 6, 7, 10, 13` |
+| `t` | `--telegram` | Telegram suite: `1, 2, 3, 6, 7, 10, 13, 14` |
 | `0` | `--no-png` | Toggle PNG screenshots and ZIP archive on/off |
 | `c` | `--theme` | Switch screenshot theme between dark and light |
 | `p` | `--hide-ip` | Anonymity mode - masks public IPv4/IPv6 addresses in output, logs, and PNGs |
 | `u` | - | Utilities: persistent BBR + Cake toggle, temporary IPv6 disable |
 
+In a terminal, `scriptest` offers to enable BBR + Cake once before the first run if BBR is inactive. Press `Enter` to keep your current settings. Without a terminal, the prompt is skipped.
+
 Non-interactive run example:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pashtetusss777/scriptest/main/scriptest.sh -o scriptest.sh
-bash scriptest.sh --quick --hide-ip
+bash scriptest.sh --quick --hide-ip </dev/null
 ```
 
 ## Output & Screenshots
@@ -58,7 +60,7 @@ Live test output streams directly to your terminal with a running timer. When sc
 | ![IP Region](docs/ipregion.png) | ![Network Quality](docs/net-quality.png) |
 
 <details>
-<summary><b>Included Tests (13)</b></summary>
+<summary><b>Included Tests (14)</b></summary>
 
 | # | ID | Description |
 |---:|---|---|
@@ -75,6 +77,7 @@ Live test output streams directly to your terminal with a running timer. When sc
 | 11 | `ram` | Sequential RAM read/write via `sysbench` (1 thread, 32 MiB blocks) |
 | 12 | `net-quality` | 14 global mirrors with country flags: RTT, jitter, packet loss, 4-stream HTTPS down/up, bufferbloat |
 | 13 | `rkn` | [CensorCheck TLAB](https://censorcheck.tlab.pw) - RKN/TSPU blocking check |
+| 14 | `disk` | Built-in `fio` test: sequential read/write (1 MiB) and mixed random 4K IOPS (50/50, QD32). Uses a temporary 256 MiB file on the report filesystem and requires 512 MiB free. |
 
 </details>
 
@@ -83,9 +86,9 @@ Live test output streams directly to your terminal with a running timer. When sc
 
 | Flag | Description |
 |---|---|
-| `-a`, `--all` | Run all core tests (asks about BBR in interactive terminals) |
+| `-a`, `--all` | Run all core tests |
 | `-f`, `--quick` | Run `sysbench,steal,ram,net-quality` |
-| `--telegram` | Run `sysbench,ipcheck,ipregion,speed-ru,speed-world,steal,rkn` |
+| `--telegram` | Run `sysbench,ipcheck,ipregion,speed-ru,speed-world,steal,rkn,disk`. Use `--skip disk` to skip the disk test. |
 | `-o`, `--only <ids>` | Run only listed test IDs (comma-separated) |
 | `-s`, `--skip <ids>` | Skip listed test IDs |
 | `-l`, `--list` | Print all test IDs and exit |
@@ -155,17 +158,21 @@ bash <(curl -sL https://raw.githubusercontent.com/pashtetusss777/scriptest/main/
 |---|---|---|
 | `a` | `--all` | Все основные тесты (2-9 и 13, без быстрых) |
 | `f` | `--quick` | Быстрый прогон: `sysbench`, `steal`, `ram`, `net-quality` (~30 сек) |
-| `t` | `--telegram` | Набор для Telegram: `1, 2, 3, 6, 7, 10, 13` |
+| `t` | `--telegram` | Набор для Telegram: `1, 2, 3, 6, 7, 10, 13, 14` |
 | `0` | `--no-png` | Включить или выключить скриншоты и ZIP |
 | `c` | `--theme` | Переключить тему скриншотов (чёрная / белая) |
 | `p` | `--hide-ip` | Анонимность - скрывает публичные IPv4/IPv6 в выводе, логах и PNG |
 | `u` | - | Утилиты: BBR + Cake (навсегда) и отключение IPv6 (до перезагрузки) |
 
-Пример запуска без меню:
+В терминале перед первым прогоном скрипт один раз предложит включить BBR + Cake, если BBR ещё не активен. Нажмите `Enter`, чтобы оставить текущие настройки. Без терминала вопрос пропускается.
+
+Тест №14 (`--only disk`) через `fio` измеряет последовательное чтение и запись блоками по 1 МиБ и случайные операции по 4 КиБ (50% чтения, 50% записи, глубина очереди 32). Он создаёт временный файл на 256 МиБ в папке отчёта, проверяет наличие 512 МиБ свободного места и сохраняет результаты в `disk.png` и сводке. Для выбора диска укажите `--workdir` на нужной файловой системе. Пропустить проверку в Telegram-наборе можно через `--skip disk`. В наборе `a` диск по-прежнему проверяет YABS.
+
+Пример запуска без меню и вопросов:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pashtetusss777/scriptest/main/scriptest.sh -o scriptest.sh
-bash scriptest.sh --quick --hide-ip
+bash scriptest.sh --quick --hide-ip </dev/null
 ```
 
 ### Результаты

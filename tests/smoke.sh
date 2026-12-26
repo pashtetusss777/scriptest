@@ -35,12 +35,14 @@ source ./scriptest.sh
 ) || die "Ошибка выбора быстрого режима или --skip."
 (
   choose_tests <<< t >/dev/null
-  [[ "${SELECTED[*]}" == 'sysbench ipcheck ipregion speed-ru speed-world steal rkn' && -z "$ONLY" ]] || exit 1
-  choose_tests <<< '13,1' >/dev/null
-  [[ "${SELECTED[*]}" == 'rkn sysbench' ]] || exit 1
+  [[ "${SELECTED[*]}" == 'sysbench ipcheck ipregion speed-ru speed-world steal rkn disk' && -z "$ONLY" ]] || exit 1
+  choose_tests <<< '13,1,14' >/dev/null
+  [[ "${SELECTED[*]}" == 'rkn sysbench disk' ]] || exit 1
   parse_flags --telegram --skip speed-ru,rkn
   choose_tests
-  [[ "${SELECTED[*]}" == 'sysbench ipcheck ipregion speed-world steal' ]]
+  [[ "${SELECTED[*]}" == 'sysbench ipcheck ipregion speed-world steal disk' ]] || exit 1
+  SKIP=disk choose_tests
+  [[ " ${SELECTED[*]} " != *' disk '* ]]
 ) || die "Неверный набор Telegram-тестов."
 bash scriptest.sh --banner | grep -qF "scriptest v$VERSION" || die "Нет баннера."
 (
@@ -79,7 +81,7 @@ printf 'q\n' | timeout 10 script -qec 'cat scriptest.sh | bash' /dev/null > "$sc
   die "Меню не приняло ввод или перерисовалось."
 items="$(sed -E $'s/\033\\[[0-9;]*m//g' "$scratch/menu" |
   awk '$1 ~ /^([1-9][0-9]*|a|f|t)\)$/ {print $1}' | paste -sd ' ')"
-[[ "$items" == '1) 2) 3) 4) 5) 6) 7) 8) 9) 10) 11) 12) 13) a) f) t)' ]] ||
+[[ "$items" == '1) 2) 3) 4) 5) 6) 7) 8) 9) 10) 11) 12) 13) 14) a) f) t)' ]] ||
   die "Нарушен порядок тестов и наборов в меню: $items"
 printf '0\nq\n' | timeout 10 script -qec 'cat scriptest.sh | bash' /dev/null > "$scratch/toggle-menu" ||
   die "Не удалось переключить скриншоты в меню."
@@ -88,14 +90,17 @@ grep -qF $'\033[32mВКЛ\033[0m' "$scratch/toggle-menu" &&
   die "В меню ВКЛ должно быть зелёным, а ВЫКЛ — красным."
 cat > "$scratch/rounds.sh" <<'SH'
 source ./scriptest.sh
+sysctl_read() { echo cubic; }
+enable_bbr() { exit 1; }
 install_deps() { :; }
 curl() { echo 203.0.113.1; }
 run_test_by_id() { run_test "$1" 'тест' 5 'echo sample'; }
 main --no-png --workdir "$SMOKE_DIR/rounds"
 SH
-printf '1\n\n13\n\nq\n' | TERM=xterm-256color timeout 12 script -qec 'bash "$TMPDIR/rounds.sh"' /dev/null > "$scratch/rounds.log" ||
+printf '1\nn\n\n13\n\nq\n' | TERM=xterm-256color timeout 12 script -qec 'bash "$TMPDIR/rounds.sh"' /dev/null > "$scratch/rounds.log" ||
   die "Пауза после прогона без скриншотов не приняла Enter."
 [[ $(grep -c 'Доступные тесты' "$scratch/rounds.log") == 3 &&
+   $(grep -c 'Включить BBR' "$scratch/rounds.log") == 1 &&
    -s "$scratch/rounds/sysbench.txt" ]] &&
   grep -qF $'\033[3J\033[2J\033[H' "$scratch/rounds.log" &&
   grep -qF 'перейти в главное меню' "$scratch/rounds.log" &&
@@ -104,9 +109,25 @@ printf '1\n\n13\n\nq\n' | TERM=xterm-256color timeout 12 script -qec 'bash "$TMP
   grep -qF sample "$scratch"/rounds/scriptest-*/rkn.txt &&
   grep -qF "$scratch/rounds" "$scratch/rounds.log" ||
   die "Повторный прогон из меню без скриншотов потерял паузу, отчёт или путь к нему."
+cat > "$scratch/bbr-prompt.sh" <<'SH'
+source ./scriptest.sh
+sysctl_read() { echo "${TEST_CC:-cubic}"; }
+enable_bbr() { exit 1; }
+install_deps() { :; }
+setup_workdir() { exit 0; }
+main "$@"
+SH
+printf 'n\n' | timeout 10 script -qec 'cat "$TMPDIR/bbr-prompt.sh" | bash -s -- --telegram' /dev/null > "$scratch/bbr-tty" &&
+  grep -qF 'Включить BBR' "$scratch/bbr-tty" || die "Запуск --telegram через пайп пропустил вопрос про BBR."
+printf 'f\n' | timeout 10 script -qec 'TEST_CC=bbr bash "$TMPDIR/bbr-prompt.sh"' /dev/null > "$scratch/bbr-on" &&
+  grep -qF 'BBR уже включён' "$scratch/bbr-on" &&
+  ! grep -qF 'Включить BBR' "$scratch/bbr-on" || die "Скрипт предложил включить уже активный BBR."
+setsid --wait bash "$scratch/bbr-prompt.sh" --quick </dev/null > "$scratch/bbr-headless" &&
+  ! grep -qF 'Включить BBR' "$scratch/bbr-headless" || die "Скрипт спросил про BBR без терминала."
 # Без скриншотов на паузе Ctrl+C должен завершать скрипт без возврата в меню.
 cat > "$scratch/nopng-int.sh" <<'SH'
 source ./scriptest.sh
+sysctl_read() { echo bbr; }
 install_deps() { :; }
 curl() { echo 203.0.113.1; }
 run_test_by_id() { run_test "$1" 'тест' 5 'echo sample'; }
@@ -555,6 +576,42 @@ if compgen -G "$OUT/.bench-*" >/dev/null; then die "Временные файл�
 
 ensure_renderer && [[ -x "$RENDER_BIN" ]] || die "Не удалось подготовить рендерер."
 (
+  OUT="$(mktemp -d "$scratch/disk-XXXXXX")" || exit 1
+  SYSINFO_FILE="$OUT/sysinfo.txt"
+  echo 'test system' > "$SYSINFO_FILE"
+  REPORT_LOGS=(sysinfo.txt)
+  REPORT_IMAGES=()
+  RESULTS=()
+  parse_flags --only disk --theme light
+  choose_tests
+  df() { printf 'Filesystem\n/dev/test 2000000 100000 1900000 5%% /\n'; }
+  fio() {
+    [[ "$PWD" == */.bench-disk-*/run && "$*" == *--filename=disk.bin*--size=256M*--direct=1*--rw=write*--rw=read*--rw=randrw* ]] || return 1
+    touch disk.bin
+    awk 'BEGIN {
+      OFS=";"; $1=3; $5=0
+      $3="seqwrite"; $48=262144; print
+      $3="seqread"; $48=0; $7=524288; print
+      $3="mixed"; $8=50100; $49=40200; print
+    }'
+  }
+  export -f df fio
+  run_test_by_id "${SELECTED[0]}"
+  make_verdict
+  [[ "$TESTS_OK" == 1 ]] && valid_png "$OUT/disk.png" &&
+    grep -qF '50.1k / 40.2k IOPS 4K' "$OUT/summary.txt" &&
+    grep -qF '512.00 MiB/s / 256.00 MiB/s' "$OUT/summary.txt" &&
+    ! compgen -G "$OUT/.bench-*" >/dev/null || exit 1
+  MAKE_PNG=0
+  fio() { echo '3;fio-3.36;seqread;0;0;0;524288'; }
+  run_test_by_id disk
+  [[ "${RESULTS[1]}" == 'disk|FAILED|'* ]] || exit 1
+  df() { printf 'Filesystem\n/dev/test 2000000 1900000 100000 95%% /\n'; }
+  fio() { touch "$SMOKE_DIR/fio-ran"; }
+  run_test_by_id disk
+  [[ "${RESULTS[2]}" == 'disk|FAILED|'* && ! -e "$scratch/fio-ran" ]]
+) || die "Ошибка теста диска, проверки свободного места или сводки."
+(
   OUT="$(mktemp -d "$scratch/fast-XXXXXX")" || exit 1
   SYSINFO_FILE="$OUT/sysinfo.txt"
   echo 'test system' > "$SYSINFO_FILE"
@@ -757,6 +814,7 @@ SH
 # Ctrl+C внутри main(): cleanup_all должен удалить пустой лог прерванного теста.
 cat > "$scratch/main-int.sh" <<'SH'
 source ./scriptest.sh
+sysctl_read() { echo bbr; }
 install_deps() { :; }
 curl() { echo 203.0.113.1; }
 run_test_by_id() { run_test sysbench 'sysbench' 30 'echo $$ > "$SMOKE_DIR/main-ready"; exec sleep 30'; }
@@ -900,7 +958,7 @@ cleanup_renderer
   make_verdict() { :; }
   make_summary() { :; }
   make_zip() { return 1; }
-  main --only sysbench
+  main --only sysbench </dev/null
 )
 [[ $? == 1 ]] || die "Ошибка сборки ZIP потерялась при выходе."
 (
@@ -912,8 +970,8 @@ cleanup_renderer
   }
   run_test_by_id() { RESULTS+=("$1|FAILED|00:00:01"); }
   OUT="$(mktemp -d "$scratch/strict-XXXXXX")" || exit 1
-  (main --only sysbench --no-png) || exit 1
-  (main --only sysbench --no-png --strict)
+  (main --only sysbench --no-png </dev/null) || exit 1
+  (main --only sysbench --no-png --strict </dev/null)
   [[ $? == 1 && -s "$OUT/summary.md" && ! -e "$OUT/summary.png" ]]
 ) || die "--strict должен вернуть 1 после сохранения отчёта."
 
