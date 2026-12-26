@@ -3017,7 +3017,7 @@ menu() {
     printf '  %b a)%b %sВсе основные тесты: 2–9, 13%s\n' \
       "${C_OK}${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
     printf '  %b f)%b Быстрые тесты: 1, 10, 11, 12\n' "$C_OK" "$C_RESET"
-    printf '  %b t)%b Telegram-тесты: 1, 2, 3, 6, 7, 10, 13 (РКН), 14 (диск)\n' "$C_OK" "$C_RESET"
+    printf '  %b t)%b Telegram-тесты: 1, 2, 3, 6, 7, 10, 13, 14\n' "$C_OK" "$C_RESET"
     local screenshots="Скриншоты и ZIP" state="ВЫКЛ" state_color="$C_ERR"
     (( MAKE_ZIP )) || screenshots="Скриншоты (без ZIP)"
     if (( MAKE_PNG )); then state="ВКЛ"; state_color="$C_OK"; fi
