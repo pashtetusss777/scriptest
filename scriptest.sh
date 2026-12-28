@@ -8,7 +8,7 @@
 #  Лицензия: MIT
 # ============================================================================
 set -u
-VERSION="0.5.7"
+VERSION="0.5.8"
 
 # ----------------------------------------------------------------------------
 # Внешний вид
@@ -25,6 +25,7 @@ err()   { printf '%s\n' "${C_BOLD}[scriptest]${C_RESET} ${C_ERR}ERROR${C_RESET} 
 warn()  { printf '%s\n' "${C_BOLD}[scriptest]${C_RESET} ${C_INFO}WARN${C_RESET} $*"; }
 die()   { err "$*"; exit 1; }
 clear_screen() {
+  (( NON_INTERACTIVE || JSON_STDOUT )) && return 0
   if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then
     clear 2>/dev/null || true
     printf '\033[3J\033[2J\033[H'
@@ -94,6 +95,11 @@ HIDE_IP=0              # 1 — скрывать IP-адреса в выводе,
 MAKE_PNG=1
 MAKE_ZIP=1
 STRICT=0
+NON_INTERACTIVE=0
+JSON_STDOUT=0
+JSON_OUT=""
+JSON_VERDICT=""
+JSON_TMP_OUT=""
 QUICK_TESTS="sysbench,steal,ram,net-quality"
 TELEGRAM_TESTS="sysbench,ipcheck,ipregion,speed-ru,speed-world,steal,rkn,disk"
 TEST_NO=0
@@ -164,6 +170,9 @@ scriptest v$VERSION — мульти-тест VPS / VDS / Dedicated
   -l, --list             показать список тестов и выйти
   -t, --theme <name>     тема скриншотов: dark (по умолчанию) | light
       --hide-ip          режим анонимности: скрыть IP-адреса в логах и PNG
+      --non-interactive  без меню, вопросов (BBR/sudo) и очистки экрана (алиас: --batch)
+      --json             чистый JSON-отчёт в stdout (логи в stderr, без PNG/ZIP и вопросов)
+      --json-out <file>  сохранить JSON-отчёт в файл ('-' — эквивалент --json)
       --no-png           не генерировать скриншоты
       --no-zip           не собирать zip-архив
       --workdir <dir>    рабочая папка для результатов
@@ -193,6 +202,17 @@ parse_flags() {
       -l|--list)    list_tests; exit 0 ;;
       -t|--theme)   need_arg "$@"; THEME="$2"; shift 2 ;;
       --hide-ip|--anon) HIDE_IP=1; shift ;;
+      --non-interactive|--batch) NON_INTERACTIVE=1; shift ;;
+      --json)       JSON_STDOUT=1; NON_INTERACTIVE=1; MAKE_PNG=0; MAKE_ZIP=0; shift ;;
+      --json-out)
+        need_arg "$@"
+        [ -n "$2" ] || { err "Для $1 нужен путь к файлу."; usage; exit 1; }
+        if [[ "$2" == "-" ]]; then
+          JSON_STDOUT=1; NON_INTERACTIVE=1; MAKE_PNG=0; MAKE_ZIP=0; JSON_OUT=""
+        else
+          JSON_OUT="$2"
+        fi
+        shift 2 ;;
       --no-png)     MAKE_PNG=0; shift ;;
       --no-zip)     MAKE_ZIP=0; shift ;;
       --workdir)    need_arg "$@"; OUT="$2"; shift 2 ;;
@@ -455,7 +475,11 @@ pkg_run() {
   fi
   # Ставим sudo снаружи timeout, чтобы timeout от root мог убить apt/dnf.
   if [ -n "$SUDO" ]; then
-    cmd=("$SUDO" "${cmd[@]}")
+    if (( NON_INTERACTIVE )); then
+      cmd=("$SUDO" -n "${cmd[@]}")
+    else
+      cmd=("$SUDO" "${cmd[@]}")
+    fi
   fi
   [ -t 1 ] && tty=1
   case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
@@ -572,7 +596,12 @@ install_deps() {
     *) warn "Пакетный менеджер не определён."; return 0 ;;
   esac
   if [ -n "$SUDO" ]; then
-    if ! $SUDO -v; then
+    if (( NON_INTERACTIVE )); then
+      if ! $SUDO -nv 2>/dev/null; then
+        warn "Нет беспарольного sudo — пропускаю установку пакетов."
+        return 0
+      fi
+    elif ! $SUDO -v; then
       warn "Не удалось получить права sudo — пропускаю установку пакетов."
       return 0
     fi
@@ -606,7 +635,11 @@ install_deps() {
   fi
   if (( need_sysbench )); then
     if [ -n "$SUDO" ]; then
-      $SUDO -nv 2>/dev/null || $SUDO -v || true
+      if (( NON_INTERACTIVE )); then
+        $SUDO -nv 2>/dev/null || true
+      else
+        $SUDO -nv 2>/dev/null || $SUDO -v || true
+      fi
     fi
     if [[ "$PKG" == dnf || "$PKG" == yum ]]; then
       os_id="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID:-}")"
@@ -638,8 +671,10 @@ cleanup_renderer() {
 cleanup_all() {
   [ -z "${ACTIVE_LOG:-}" ] || rm -f -- "$ACTIVE_LOG"
   [ -z "${ZIP_TMP_DIR:-}" ] || rm -rf -- "$ZIP_TMP_DIR"
+  [ -z "${JSON_TMP_OUT:-}" ] || rm -rf -- "$JSON_TMP_OUT"
   ACTIVE_LOG=""
   ZIP_TMP_DIR=""
+  JSON_TMP_OUT=""
   cleanup_renderer
 }
 
@@ -705,17 +740,25 @@ os_name() {
 }
 
 setup_workdir() {
+  JSON_TMP_OUT=""
   if [ -z "$OUT" ]; then
-    OUT="$(mktemp -d "$PWD/scriptest-$(date +%Y%m%d-%H%M%S)-XXXXXX")" ||
-      die "Не удалось создать папку отчёта."
-    OUT_CREATED=1
+    if (( JSON_STDOUT )); then
+      OUT="$(mktemp -d "$PWD/.scriptest-json-XXXXXX" 2>/dev/null || mktemp -d "${TMPDIR:-/tmp}/scriptest-json-XXXXXX")" ||
+        die "Не удалось создать временную папку отчёта."
+      OUT_CREATED=1
+      JSON_TMP_OUT="$OUT"
+    else
+      OUT="$(mktemp -d "$PWD/scriptest-$(date +%Y%m%d-%H%M%S)-XXXXXX")" ||
+        die "Не удалось создать папку отчёта."
+      OUT_CREATED=1
+    fi
   else
     mkdir -p -- "$OUT" || die "Не удалось создать папку: $OUT"
     OUT="$(cd -- "$OUT" && pwd -P)" || die "Не удалось открыть папку отчёта."
     (shopt -s dotglob nullglob; files=("$OUT"/*); ((${#files[@]} == 0))) ||
       die "Укажи пустую папку для отчёта: $OUT"
   fi
-  info "Результаты: $OUT"
+  [ -n "${JSON_TMP_OUT:-}" ] || info "Результаты: $OUT"
 
   # sysinfo.txt — шапка для summary и скриншотов
   SYSINFO_FILE="$OUT/sysinfo.txt"
@@ -2259,9 +2302,10 @@ collect_results() {
 # Пороговые оценки — ориентир по этому прогону. Отсутствующие измерения
 # остаются N/A. Логи разбираются как данные, без выполнения их содержимого.
 write_verdict() {
-  local id st file
-  local -a logs=("$SYSINFO_FILE") issues=()
-  for id in "${SELECTED[@]}"; do
+  local out_fmt="${1:-text}" id st file
+  local -a logs=() issues=()
+  if [[ -n "${SYSINFO_FILE:-}" && -f "$SYSINFO_FILE" ]]; then logs+=("$SYSINFO_FILE"); fi
+  for id in ${SELECTED[@]+"${SELECTED[@]}"}; do
     st="${TEST_STATUSES[$id]:-SKIPPED}"
     [[ "$st" == OK ]] || issues+=("$id: $st")
     [[ "$st" == OK || "$st" == PARTIAL ]] || continue
@@ -2273,12 +2317,42 @@ write_verdict() {
       geocheck)
         for file in "$OUT"/geocheck*.txt; do [[ -f "$file" ]] && logs+=("$file"); done ;;
       speed-world) if [[ -f "$OUT/$id-fallback.txt" ]]; then logs+=("$OUT/$id-fallback.txt"); else logs+=("$OUT/$id.txt"); fi ;;
-      *) logs+=("$OUT/$id.txt") ;;
+      *) [[ -f "$OUT/$id.txt" ]] && logs+=("$OUT/$id.txt") ;;
     esac
   done
+  (( ${#logs[@]} > 0 )) || logs=(/dev/null)
   local IFS=';'
-  LC_ALL=C awk -v done="$TESTS_OK/${#SELECTED[@]}" -v elapsed="$(format_duration "$TESTS_ELAPSED")" \
+  LC_ALL=C awk -v out_fmt="$out_fmt" -v done="$TESTS_OK/${#SELECTED[@]}" -v elapsed="$(format_duration "$TESTS_ELAPSED")" \
     -v issues="${issues[*]:-}" -v theme="$THEME" '
+    function jinit(   k) {
+      for (k = 1; k < 32; k++) jesc[sprintf("%c", k)] = sprintf("\\u%04x", k)
+      jesc[sprintf("%c", 8)]  = "\\b"
+      jesc[sprintf("%c", 9)]  = "\\t"
+      jesc[sprintf("%c", 10)] = "\\n"
+      jesc[sprintf("%c", 12)] = "\\f"
+      jesc[sprintf("%c", 13)] = "\\r"
+      jesc["\\"] = "\\\\"
+      jesc["\""] = "\\\""
+    }
+    function jstr(s,   k, L, ch, out) {
+      out = ""; L = length(s)
+      for (k = 1; k <= L; k++) {
+        ch = substr(s, k, 1)
+        out = out (ch in jesc ? jesc[ch] : ch)
+      }
+      return "\"" out "\""
+    }
+    function jopt(s) { return s != "" ? jstr(s) : "null" }
+    function jnum(v, ok, fmt) { return ok ? sprintf(fmt, v + 0) : "null" }
+    function jarr(arr, cnt,   k, out) {
+      if (cnt <= 0) return "[]"
+      out = "["
+      for (k = 1; k <= cnt; k++) out = out (k > 1 ? ", " : "") jstr(arr[k])
+      return out "]"
+    }
+    function jgrade(g) {
+      return g > 0 ? "{ \"grade\": " jstr(letter[g]) ", \"score\": " sprintf("%d", g) " }" : "{ \"grade\": null, \"score\": null }"
+    }
     function color(s, c) { return c != "" ? "\033[" c "m" s "\033[0m" : s }
     function grade(n) { return n ? color(letter[n], "1;" ink[n]) : color("—", dim) }
     function min(a, b) { return a < b ? a : b }
@@ -2402,7 +2476,7 @@ write_verdict() {
     { gsub(/\033\[[0-9;]*m/, "") }
     src=="sysinfo" && index($0, ":") {
       sk=$0; sub(/[ \t]*:.*/, "", sk); sub(/^[^A-Za-z]+/, "", sk)
-      sv=$0; sub(/^[^:]*:[ \t]*/, "", sv)
+      sv=$0; sub(/^[^:]*:[ \t]*/, "", sv); sub(/[ \t]+$/, "", sv)
       if (sv!="" && sv!="?" && sv!="unknown") sys[sk]=sv
     }
     src=="sysbench" && /events per second:/ && $NF~/^[0-9.]+$/ { eps=$NF+0 }
@@ -2486,11 +2560,13 @@ write_verdict() {
               if ($i=="Block") {
                 if (!seenBlk[sn]) {
                   seenBlk[sn] = 1
+                  blkArr[++nBlk] = sn
                   blkList = blkList (blkList ? ", " : "") sn
                   if (!blocked) blocked = sn ": блокировка (IPv" substr(src, length(src)) ")"
                 }
               } else if (!seenLim[sn]) {
                 seenLim[sn] = 1
+                limArr[++nLim] = sn
                 limList = limList (limList ? ", " : "") sn
               }
             }
@@ -2626,6 +2702,90 @@ write_verdict() {
       overall = (count ? int(sum / count + 0.5) : 0)
       if (overall == 6 && sum != 6 * count) overall = 5
 
+      if (out_fmt == "json") {
+        jinit()
+        ni = (issues != "" ? split(issues, badTests, ";") : 0)
+        hostVal = (sys["Hostname"] != "" ? sys["Hostname"] : sys["Host"])
+        print "{"
+        print "  \"system\": {"
+        print "    \"hostname\": " jopt(hostVal) ","
+        print "    \"ip\": " jopt(sys["IP"]) ","
+        print "    \"os\": " jopt(sys["OS"]) ","
+        print "    \"kernel\": " jopt(sys["Kernel"]) ","
+        print "    \"virt\": " jopt(sys["Virt"]) ","
+        print "    \"cpu\": " jopt(sys["CPU"]) ","
+        print "    \"ram\": " jopt(sys["RAM"]) ","
+        print "    \"disk_root\": " jopt(sys["Disk /"]) ","
+        print "    \"tcp_cc\": " jopt(sys["TCP CC"]) ","
+        print "    \"date_utc\": " jopt(sys["Date"])
+        print "  },"
+        print "  \"verdict\": {"
+        if (count > 0) {
+          print "    \"overall\": { \"grade\": " jstr(letter[overall]) ", \"score\": " sprintf("%d", overall) ", \"average\": " sprintf("%.2f", sum / count) " },"
+        } else {
+          print "    \"overall\": { \"grade\": null, \"score\": null, \"average\": null },"
+        }
+        print "    \"categories\": {"
+        print "      \"cpu\": " jgrade(cpu) ","
+        print "      \"disk\": " jgrade(disk) ","
+        print "      \"net\": " jgrade(net) ","
+        print "      \"ip\": " jgrade(ip)
+        print "    },"
+        print "    \"positives\": " jarr(pos, npos) ","
+        print "    \"negatives\": " jarr(neg, nneg) ","
+        print "    \"issues\": " jarr(badTests, ni)
+        print "  },"
+        print "  \"metrics\": {"
+        print "    \"cpu\": {"
+        print "      \"sysbench_eps\": " jnum(eps, eps > 0, "%.2f") ","
+        print "      \"geekbench_version\": " jnum(gb, gb != "", "%d") ","
+        print "      \"geekbench_single\": " jnum(core["Single"], core["Single"] != "", "%d") ","
+        print "      \"geekbench_multi\": " jnum(core["Multi"], core["Multi"] != "", "%d") ","
+        print "      \"steal_avg_pct\": " jnum(steal, haveSteal, "%.2f") ","
+        print "      \"steal_peak_pct\": " jnum(peak, haveSteal, "%.2f")
+        print "    },"
+        print "    \"ram\": {"
+        print "      \"read_mibs\": " jnum(ram["read"], ram["read"] > 0, "%.2f") ","
+        print "      \"write_mibs\": " jnum(ram["write"], ram["write"] > 0, "%.2f")
+        print "    },"
+        print "    \"disk\": {"
+        print "      \"read_iops_4k\": " jnum(io["Read"], io["Read"] > 0, "%.0f") ","
+        print "      \"write_iops_4k\": " jnum(io["Write"], io["Write"] > 0, "%.0f") ","
+        print "      \"read_seq\": " jopt(seq["Read"]) ","
+        print "      \"write_seq\": " jopt(seq["Write"])
+        print "    },"
+        print "    \"net\": {"
+        print "      \"download_mbps\": " jnum(down, down > 0, "%.1f") ","
+        print "      \"upload_mbps\": " jnum(up, up > 0, "%.1f") ","
+        print "      \"bufferbloat_ms\": " jnum(bloat, haveBloat, "%.0f") ","
+        print "      \"min_rtt_ms\": " jnum(rtt, probes > 0, "%.2f") ","
+        print "      \"min_rtt_node\": " jopt(probes > 0 ? city : "") ","
+        print "      \"jitter_ms\": " jnum(jitter, probes > 0, "%.2f") ","
+        print "      \"loss_pct\": " jnum(loss, probes > 0, "%.1f") ","
+        print "      \"probes_ok\": " jnum(probes, probes > 0, "%d") ","
+        print "      \"probes_total\": " jnum(probesTot ? probesTot : probes, probes > 0, "%d")
+        print "    },"
+        print "    \"ip\": {"
+        print "      \"country\": " jopt(ipCountry) ","
+        print "      \"type\": " jopt(ipType) ","
+        print "      \"source\": " jopt(checks > 0 ? source : "") ","
+        print "      \"passed\": " jnum(passed, checks > 0, "%d") ","
+        print "      \"checks\": " jnum(checks, checks > 0, "%d") ","
+        print "      \"dnsbl\": " jnum(dnsbl, haveDns, "%d") ","
+        print "      \"blocked\": " jarr(blkArr, nBlk) ","
+        print "      \"limited\": " jarr(limArr, nLim)
+        print "    },"
+        print "    \"rkn\": {"
+        print "      \"ok\": " jnum(rknOk, haveRkn, "%d") ","
+        print "      \"blocked\": " jnum(rknBlk, haveRkn, "%d") ","
+        print "      \"partial\": " jnum(rknPar, haveRkn, "%d") ","
+        print "      \"total\": " jnum(rknTot, haveRkn, "%d")
+        print "    }"
+        print "  }"
+        print "}"
+        exit 0
+      }
+
       weakName = ""; weakG = 9
       if (cpu > 0 && cpu < weakG)   { weakG = cpu;  weakName = "CPU" }
       if (disk > 0 && disk < weakG) { weakG = disk; weakName = "Диск" }
@@ -2731,12 +2891,148 @@ write_verdict() {
 make_verdict() {
   collect_results
   write_verdict > "$OUT/summary.txt" || die "Не удалось записать сводку."
+  if (( JSON_STDOUT )) || [ -n "$JSON_OUT" ]; then
+    JSON_VERDICT="$(write_verdict json)" || die "Не удалось сформировать JSON-сводку."
+  fi
   REPORT_LOGS=(summary.txt "${REPORT_LOGS[@]}")
   local -a previous=(${REPORT_IMAGES[@]+"${REPORT_IMAGES[@]}"})
   REPORT_IMAGES=()
   render_pngs summary.txt
   REPORT_IMAGES+=(${previous[@]+"${previous[@]}"})
   info "Успешно: $TESTS_OK/${#SELECTED[@]} · время тестов: $(format_duration "$TESTS_ELAPSED")"
+}
+
+emit_json() {
+  local zip_status="${1:-0}" ok_flag=0 ts workdir_val="" archive_val=""
+  local logs_joined="" imgs_joined="" res_joined="" payload="" jdir=""
+  local -a out_logs=() out_imgs=()
+  if (( zip_status == 0 && ${#SELECTED[@]} > 0 && TESTS_OK == ${#SELECTED[@]} )); then
+    ok_flag=1
+  fi
+  ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  if [ -z "${JSON_TMP_OUT:-}" ]; then
+    if [[ -n "${OUT:-}" && -d "$OUT" ]]; then
+      workdir_val="$OUT"
+      out_logs=(${REPORT_LOGS[@]+"${REPORT_LOGS[@]}"})
+      if [[ -f "$OUT/summary.md" ]]; then out_logs+=(summary.md); fi
+    fi
+    if [[ -n "${LAST_ARCHIVE:-}" ]]; then archive_val="$LAST_ARCHIVE"; fi
+    if [[ -n "$archive_val" || -n "$workdir_val" ]]; then
+      out_imgs=(${REPORT_IMAGES[@]+"${REPORT_IMAGES[@]}"})
+    fi
+  fi
+  if (( ${#RESULTS[@]} > 0 )); then res_joined="$(printf '%s\n' "${RESULTS[@]}")"; fi
+  if (( ${#out_logs[@]} > 0 )); then logs_joined="$(printf '%s\n' "${out_logs[@]}")"; fi
+  if (( ${#out_imgs[@]} > 0 )); then imgs_joined="$(printf '%s\n' "${out_imgs[@]}")"; fi
+
+  payload="$(
+    SCRIPTEST_VER="$VERSION" \
+    SCRIPTEST_TS="$ts" \
+    SCRIPTEST_OK="$ok_flag" \
+    SCRIPTEST_DUR="${RUN_ELAPSED:-${TESTS_ELAPSED:-0}}" \
+    SCRIPTEST_TDUR="${TESTS_ELAPSED:-0}" \
+    SCRIPTEST_TOK="${TESTS_OK:-0}" \
+    SCRIPTEST_TTOT="${#SELECTED[@]}" \
+    SCRIPTEST_JV="${JSON_VERDICT:-}" \
+    SCRIPTEST_RES="$res_joined" \
+    SCRIPTEST_WD="$workdir_val" \
+    SCRIPTEST_ARCH="$archive_val" \
+    SCRIPTEST_LOGS="$logs_joined" \
+    SCRIPTEST_IMGS="$imgs_joined" \
+    LC_ALL=C awk '
+      function jinit(   k) {
+        for (k = 1; k < 32; k++) jesc[sprintf("%c", k)] = sprintf("\\u%04x", k)
+        jesc[sprintf("%c", 8)]  = "\\b"
+        jesc[sprintf("%c", 9)]  = "\\t"
+        jesc[sprintf("%c", 10)] = "\\n"
+        jesc[sprintf("%c", 12)] = "\\f"
+        jesc[sprintf("%c", 13)] = "\\r"
+        jesc["\\"] = "\\\\"
+        jesc["\""] = "\\\""
+      }
+      function jstr(s,   k, L, ch, out) {
+        out = ""; L = length(s)
+        for (k = 1; k <= L; k++) {
+          ch = substr(s, k, 1)
+          out = out (ch in jesc ? jesc[ch] : ch)
+        }
+        return "\"" out "\""
+      }
+      function jopt(s) { return s != "" ? jstr(s) : "null" }
+      function jlines(raw,   n, a, k, out, cnt) {
+        if (raw == "") return "[]"
+        n = split(raw, a, "\n")
+        out = "["; cnt = 0
+        for (k = 1; k <= n; k++) {
+          if (a[k] == "") continue
+          out = out (cnt > 0 ? ", " : "") jstr(a[k])
+          cnt++
+        }
+        return out "]"
+      }
+      BEGIN {
+        jinit()
+        print "{"
+        print "  \"schema_version\": 1,"
+        print "  \"version\": " jstr(ENVIRON["SCRIPTEST_VER"]) ","
+        print "  \"timestamp\": " jstr(ENVIRON["SCRIPTEST_TS"]) ","
+        print "  \"ok\": " (ENVIRON["SCRIPTEST_OK"] == "1" ? "true" : "false") ","
+        print "  \"duration_sec\": " sprintf("%d", ENVIRON["SCRIPTEST_DUR"] + 0) ","
+        print "  \"tests_duration_sec\": " sprintf("%d", ENVIRON["SCRIPTEST_TDUR"] + 0) ","
+        print "  \"tests_ok\": " sprintf("%d", ENVIRON["SCRIPTEST_TOK"] + 0) ","
+        print "  \"tests_total\": " sprintf("%d", ENVIRON["SCRIPTEST_TTOT"] + 0) ","
+        body = ENVIRON["SCRIPTEST_JV"]
+        sub(/^\{[ \t]*\n/, "", body)
+        sub(/\n\}[ \t]*$/, "", body)
+        if (body != "") {
+          print body ","
+        } else {
+          print "  \"system\": {},"
+          print "  \"verdict\": {},"
+          print "  \"metrics\": {},"
+        }
+        rawRes = ENVIRON["SCRIPTEST_RES"]
+        nRes = (rawRes != "" ? split(rawRes, rLines, "\n") : 0)
+        tCount = 0
+        for (k = 1; k <= nRes; k++) if (rLines[k] != "") tIdx[++tCount] = k
+        if (tCount == 0) {
+          print "  \"tests\": [],"
+        } else {
+          print "  \"tests\": ["
+          for (k = 1; k <= tCount; k++) {
+            split(rLines[tIdx[k]], p, "|")
+            if (p[3] ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) {
+              split(p[3], dp, ":")
+              dsec = sprintf("%d", dp[1] * 3600 + dp[2] * 60 + dp[3])
+            } else {
+              dsec = "null"
+            }
+            comma = (k < tCount ? "," : "")
+            print "    { \"id\": " jstr(p[1]) ", \"status\": " jstr(p[2]) ", \"duration\": " jstr(p[3]) ", \"duration_sec\": " dsec " }" comma
+          }
+          print "  ],"
+        }
+        print "  \"artifacts\": {"
+        print "    \"workdir\": " jopt(ENVIRON["SCRIPTEST_WD"]) ","
+        print "    \"archive\": " jopt(ENVIRON["SCRIPTEST_ARCH"]) ","
+        print "    \"logs\": " jlines(ENVIRON["SCRIPTEST_LOGS"]) ","
+        print "    \"images\": " jlines(ENVIRON["SCRIPTEST_IMGS"])
+        print "  }"
+        print "}"
+      }'
+  )" || { warn "Не удалось сформировать JSON-отчёт."; return 1; }
+
+  if [ -n "$JSON_OUT" ]; then
+    jdir="$(dirname -- "$JSON_OUT")"
+    if ! mkdir -p -- "$jdir" 2>/dev/null || ! printf '%s\n' "$payload" > "$JSON_OUT"; then
+      warn "Не удалось записать JSON: $JSON_OUT"
+      return 1
+    fi
+    ok "JSON: $JSON_OUT"
+  fi
+  if (( JSON_STDOUT )); then
+    printf '%s\n' "$payload" >&3 || return 1
+  fi
 }
 
 make_summary() {
@@ -2765,13 +3061,13 @@ make_summary() {
       printf -- '- `%s`\n' "$f"
     done
   } > "$md" || die "Не удалось создать $md"
-  ok "Summary: $md"
+  [ -n "${JSON_TMP_OUT:-}" ] || ok "Summary: $md"
 }
 
 make_zip() {
   LAST_ARCHIVE=""
   if (( ! MAKE_ZIP || ! MAKE_PNG )); then
-    info "Без архива. Файлы отчёта: $OUT"
+    [ -n "${JSON_TMP_OUT:-}" ] || info "Без архива. Файлы отчёта: $OUT"
     return 0
   fi
   if (( ${#REPORT_IMAGES[@]} == 0 )); then
@@ -3112,6 +3408,21 @@ choose_tests() {
 main() {
   parse_flags "$@"
   case "$THEME" in light|dark) ;; *) die "Тема должна быть light или dark." ;; esac
+  if [ -n "$JSON_OUT" ] && [ -d "$JSON_OUT" ]; then
+    die "Путь --json-out указывает на папку: $JSON_OUT"
+  fi
+  if (( NON_INTERACTIVE )) && [ -z "$ONLY" ]; then
+    die "В неинтерактивном режиме укажи --quick, --all, --telegram или --only <id>."
+  fi
+
+  local json_fd_open=0
+  if (( JSON_STDOUT )); then
+    exec 3>&1 1>&2
+    json_fd_open=1
+    if [ ! -t 2 ]; then
+      C_RESET=''; C_BOLD=''; C_DIM=''; C_OK=''; C_ERR=''; C_INFO=''; C_WHITE=''
+    fi
+  fi
 
   clear_screen
   info "scriptest v$VERSION"
@@ -3137,11 +3448,13 @@ main() {
   trap 'cleanup_all; exit 130' INT
   trap 'cleanup_all; exit 143' TERM
 
-  if [ -t 0 ]; then
-    offer_bbr
-  elif [[ $- == *s* && -t 1 ]] && ( exec </dev/tty ) 2>/dev/null; then
-    # При curl | bash -s -- ... stdin занят кодом скрипта.
-    offer_bbr </dev/tty
+  if (( ! NON_INTERACTIVE )); then
+    if [ -t 0 ]; then
+      offer_bbr
+    elif [[ $- == *s* && -t 1 ]] && ( exec </dev/tty ) 2>/dev/null; then
+      # При curl | bash -s -- ... stdin занят кодом скрипта.
+      offer_bbr </dev/tty
+    fi
   fi
 
   while true; do
@@ -3157,6 +3470,7 @@ main() {
     RESULTS=()
     TESTS_ELAPSED=0
     RUN_ELAPSED=""
+    JSON_VERDICT=""
     local run_start=$SECONDS
     REPORT_IMAGES=()
     setup_workdir
@@ -3180,7 +3494,15 @@ main() {
     local zip_status=0
     make_zip || zip_status=$?
     (( zip_status == 0 )) || report_status=$zip_status
-    (( interactive )) || return "$report_status"
+    if (( JSON_STDOUT )) || [ -n "$JSON_OUT" ]; then
+      local json_status=0
+      emit_json "$zip_status" || json_status=$?
+      (( json_status == 0 )) || report_status=$json_status
+    fi
+    if (( ! interactive )); then
+      if (( json_fd_open )); then exec 1>&3 3>&-; fi
+      return "$report_status"
+    fi
     local run_dur
     run_dur="$(format_duration "$RUN_ELAPSED")"
     if (( zip_status == 0 && TESTS_OK == TEST_TOTAL )); then

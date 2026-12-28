@@ -945,6 +945,7 @@ ln -s report-4.zip "$scratch/report-5.zip" || exit 1
 make_zip && [ -f "$scratch/report-6.zip" ] && [ ! -e "$OUT" ] &&
   [ ! -e "$scratch/report-4.zip/.images.zip" ] ||
   die "После полного ZIP осталась рабочая папка."
+cp "$REAL_RENDER" "$scratch/render-bin" || die "Не удалось скопировать рендерер."
 render_dir="$RENDER_DIR"
 cleanup_renderer
 [[ -z "$render_dir" || ! -e "$render_dir" ]] || die "Временная папка рендерера осталась."
@@ -974,6 +975,192 @@ cleanup_renderer
   (main --only sysbench --no-png --strict </dev/null)
   [[ $? == 1 && -s "$OUT/summary.md" && ! -e "$OUT/summary.png" ]]
 ) || die "--strict должен вернуть 1 после сохранения отчёта."
+
+# Неинтерактивный режим (--non-interactive / --batch) и сериализованный вывод (--json / --json-out).
+(
+  ! (main --non-interactive </dev/null 2>/dev/null) || exit 1
+  ! (main --json </dev/null >/dev/null 2>&1) || exit 1
+  ! (main --only sysbench --json-out "$scratch" </dev/null 2>/dev/null) || exit 1
+) || die "--non-interactive / --json / --json-out должны валидировать аргументы."
+cat > "$scratch/noninteractive-tty.sh" <<'SH'
+source ./scriptest.sh
+offer_bbr() { echo "BBR_PROMPT_CALLED" > "$SMOKE_DIR/bbr-called"; return 1; }
+install_deps() { :; }
+curl() { echo 203.0.113.42; }
+run_test_by_id() {
+  local log="$OUT/$1.txt"
+  printf 'events per second: 4200.50\n' > "$log"
+  REPORT_LOGS+=("$1.txt")
+  RESULTS+=("$1|OK|00:00:02")
+  TESTS_ELAPSED=$((TESTS_ELAPSED + 2))
+}
+main --non-interactive --no-png --only sysbench --workdir "$SMOKE_DIR/ni-out" --json-out "$SMOKE_DIR/ni.json"
+SH
+timeout 20 script -qec 'bash "$TMPDIR/noninteractive-tty.sh"' /dev/null > "$scratch/ni-tty.log" ||
+  die "--non-interactive завершился с ошибкой в TTY."
+[[ ! -e "$scratch/bbr-called" && -s "$scratch/ni.json" ]] ||
+  die "--non-interactive вызвал BBR-вопрос или не создал --json-out."
+(
+  # Чистый JSON в stdout (--json): stdout должен парситься как валидный JSON без мусора,
+  # а временная папка — удаляться после выхода; --strict + провал теста всё равно печатает JSON и возвращает 1.
+  json_cwd="$scratch/json-cwd"
+  mkdir -p "$json_cwd" || exit 1
+  cat > "$scratch/json-run.sh" <<SH
+source "$PWD/scriptest.sh"
+SH
+  cat >> "$scratch/json-run.sh" <<'SH'
+install_deps() { :; }
+curl() { echo 203.0.113.77; }
+run_test_by_id() {
+  local id="$1" log="$OUT/$1.txt"
+  case "$id" in
+    sysbench)
+      printf 'events per second: 5123.45\n' > "$log"
+      REPORT_LOGS+=("$id.txt"); RESULTS+=("$id|OK|00:00:04"); TESTS_ELAPSED=$((TESTS_ELAPSED + 4)) ;;
+    steal)
+      printf '  CPU Steal: 0.25%% · max 0.50%% · норма\n' > "$log"
+      REPORT_LOGS+=("$id.txt"); RESULTS+=("$id|OK|00:00:05"); TESTS_ELAPSED=$((TESTS_ELAPSED + 5)) ;;
+    ram)
+      printf '  ▍ read    18250.50 MiB/s\n  ▍ write   14100.25 MiB/s\n' > "$log"
+      REPORT_LOGS+=("$id.txt"); RESULTS+=("$id|OK|00:00:03"); TESTS_ELAPSED=$((TESTS_ELAPSED + 3)) ;;
+    disk)
+      printf '  ▍ read        1250.50 MiB/s                  52000 IOPS\n' > "$log"
+      printf '  ▍ write        980.25 MiB/s                  48000 IOPS\n' >> "$log"
+      REPORT_LOGS+=("$id.txt"); RESULTS+=("$id|OK|00:00:06"); TESTS_ELAPSED=$((TESTS_ELAPSED + 6)) ;;
+    net-quality)
+      printf '  ▍ загрузка   940 мбит/с\n  ▍ отдача     910 мбит/с\n  ▍ буферблоат  +4 мс\n' > "$log"
+      printf '  мин. rtt 1.50 мс (Cloudflare) · джиттер 0.30 мс · потери 0.0%% · узлов 14/14\n' >> "$log"
+      REPORT_LOGS+=("$id.txt"); RESULTS+=("$id|OK|00:00:10"); TESTS_ELAPSED=$((TESTS_ELAPSED + 10)) ;;
+    rkn)
+      printf 'OK:10  BLOCKED:2  PARTIAL:1  Total:13\n' > "$log"
+      REPORT_LOGS+=("$id.txt"); RESULTS+=("$id|OK|00:00:02"); TESTS_ELAPSED=$((TESTS_ELAPSED + 2)) ;;
+    *)
+      REPORT_LOGS+=("$id.txt"); : > "$log"; RESULTS+=("$id|FAILED|00:00:01"); TESTS_ELAPSED=$((TESTS_ELAPSED + 1)) ;;
+  esac
+  render_pngs "$id.txt"
+}
+main "$@"
+SH
+  # Строгий парсер JSON для проверок: python3 (CI/Linux) или go (минимальные образы без python3).
+  if command -v python3 >/dev/null 2>&1; then
+    jget() {
+      python3 - "$1" "$2" <<'PY'
+import json, sys
+v = json.load(open(sys.argv[1], encoding="utf-8"))
+for p in sys.argv[2].split("."):
+    if p == "#": v = len(v)
+    elif isinstance(v, list): v = v[int(p)]
+    else: v = v[p]
+if v is None: print("null")
+elif isinstance(v, bool): print("true" if v else "false")
+elif isinstance(v, float) and v.is_integer(): print(int(v))
+else: print(v)
+PY
+    }
+  elif command -v go >/dev/null 2>&1; then
+    cat > "$scratch/jget.go" <<'GO'
+package main
+import ("encoding/json"; "fmt"; "os"; "strconv"; "strings")
+func main() {
+  b, err := os.ReadFile(os.Args[1])
+  if err != nil { os.Exit(1) }
+  var v any
+  if err := json.Unmarshal(b, &v); err != nil { os.Exit(1) }
+  for _, p := range strings.Split(os.Args[2], ".") {
+    switch cur := v.(type) {
+    case map[string]any:
+      var ok bool; v, ok = cur[p]; if !ok { os.Exit(1) }
+    case []any:
+      if p == "#" { v = float64(len(cur)); continue }
+      i, err := strconv.Atoi(p); if err != nil || i < 0 || i >= len(cur) { os.Exit(1) }
+      v = cur[i]
+    default: os.Exit(1)
+    }
+  }
+  switch x := v.(type) {
+  case nil: fmt.Println("null")
+  case bool: fmt.Println(x)
+  case float64: fmt.Println(strconv.FormatFloat(x, 'f', -1, 64))
+  case string: fmt.Println(x)
+  default: os.Exit(1)
+  }
+}
+GO
+    go build -o "$scratch/jget" "$scratch/jget.go" || exit 1
+    jget() { "$scratch/jget" "$1" "$2"; }
+  else
+    die "Нужен python3 или go для проверки JSON."
+  fi
+
+  ( cd "$json_cwd" && bash "$scratch/json-run.sh" --json --hide-ip --only sysbench,steal,ram,disk,net-quality,rkn --json-out "$scratch/full.json" > "$scratch/stdout.json" 2> "$scratch/stderr.log" ) || exit 1
+  cmp -s "$scratch/stdout.json" "$scratch/full.json" || exit 1
+  [[ -z "$(ls -A "$json_cwd")" ]] || exit 1
+  grep -qF '[scriptest]' "$scratch/stderr.log" || exit 1
+  ! grep -qF '203.0.113.77' "$scratch/stdout.json" || exit 1
+
+  f="$scratch/stdout.json"
+  [[ "$(jget "$f" schema_version)" == 1 ]] || exit 1
+  [[ "$(jget "$f" version)" == "$VERSION" ]] || exit 1
+  [[ "$(jget "$f" ok)" == true ]] || exit 1
+  [[ "$(jget "$f" tests_ok)" == 6 && "$(jget "$f" tests_total)" == 6 ]] || exit 1
+  [[ "$(jget "$f" tests_duration_sec)" == 30 ]] || exit 1
+  [[ "$(jget "$f" system.ip)" == '***.***.***.***' ]] || exit 1
+  [[ "$(jget "$f" verdict.overall.grade)" == A ]] || exit 1
+  [[ "$(jget "$f" verdict.categories.cpu.grade)" == 'A+' ]] || exit 1
+  [[ "$(jget "$f" verdict.categories.disk.grade)" == B ]] || exit 1
+  [[ "$(jget "$f" verdict.categories.net.grade)" == A ]] || exit 1
+  [[ "$(jget "$f" metrics.cpu.sysbench_eps)" == 5123.45 ]] || exit 1
+  [[ "$(jget "$f" metrics.cpu.steal_avg_pct)" == 0.25 ]] || exit 1
+  [[ "$(jget "$f" metrics.cpu.steal_peak_pct)" == 0.5 ]] || exit 1
+  [[ "$(jget "$f" metrics.ram.read_mibs)" == 18250.5 ]] || exit 1
+  [[ "$(jget "$f" metrics.ram.write_mibs)" == 14100.25 ]] || exit 1
+  [[ "$(jget "$f" metrics.disk.read_iops_4k)" == 52000 ]] || exit 1
+  [[ "$(jget "$f" metrics.disk.write_iops_4k)" == 48000 ]] || exit 1
+  [[ "$(jget "$f" metrics.disk.read_seq)" == '1250.50 MiB/s' ]] || exit 1
+  [[ "$(jget "$f" metrics.net.download_mbps)" == 940 ]] || exit 1
+  [[ "$(jget "$f" metrics.net.upload_mbps)" == 910 ]] || exit 1
+  [[ "$(jget "$f" metrics.net.bufferbloat_ms)" == 4 ]] || exit 1
+  [[ "$(jget "$f" metrics.net.min_rtt_ms)" == 1.5 ]] || exit 1
+  [[ "$(jget "$f" metrics.net.min_rtt_node)" == Cloudflare ]] || exit 1
+  [[ "$(jget "$f" metrics.net.probes_ok)" == 14 ]] || exit 1
+  [[ "$(jget "$f" metrics.rkn.ok)" == 10 && "$(jget "$f" metrics.rkn.blocked)" == 2 && "$(jget "$f" metrics.rkn.partial)" == 1 && "$(jget "$f" metrics.rkn.total)" == 13 ]] || exit 1
+  [[ "$(jget "$f" tests.#)" == 6 && "$(jget "$f" tests.0.duration_sec)" == 4 ]] || exit 1
+  [[ "$(jget "$f" artifacts.workdir)" == null && "$(jget "$f" artifacts.archive)" == null && "$(jget "$f" artifacts.logs.#)" == 0 ]] || exit 1
+
+  [[ "$(jget "$scratch/ni.json" ok)" == true ]] || exit 1
+  [[ "$(jget "$scratch/ni.json" system.ip)" == 203.0.113.42 ]] || exit 1
+  [[ "$(jget "$scratch/ni.json" artifacts.workdir)" != null ]] || exit 1
+  grep -qF '"summary.md"' "$scratch/ni.json" || exit 1
+
+  # --json + --strict при ошибке теста: код 1 и валидный JSON с ok=false.
+  rc=0
+  ( cd "$json_cwd" && bash "$scratch/json-run.sh" --json --strict --only sysbench,dpi > "$scratch/fail.json" 2>/dev/null ) || rc=$?
+  [[ "$rc" == 1 ]] || exit 1
+  [[ "$(jget "$scratch/fail.json" ok)" == false ]] || exit 1
+  [[ "$(jget "$scratch/fail.json" tests_ok)" == 1 && "$(jget "$scratch/fail.json" tests_total)" == 2 ]] || exit 1
+  [[ "$(jget "$scratch/fail.json" tests.1.id)" == dpi && "$(jget "$scratch/fail.json" tests.1.status)" == FAILED ]] || exit 1
+
+  # --json-out вместе с PNG+ZIP: после упаковки архива и очистки $OUT JSON содержит archive и метрики.
+  zip_cwd="$scratch/json-zip-cwd"
+  mkdir -p "$zip_cwd" || exit 1
+  ( cd "$zip_cwd" && SCRIPTEST_RENDER="$scratch/render-bin" bash "$scratch/json-run.sh" --non-interactive --only sysbench --json-out "$scratch/with-zip.json" >/dev/null 2>&1 ) || exit 1
+  [[ "$(jget "$scratch/with-zip.json" ok)" == true ]] || exit 1
+  [[ "$(jget "$scratch/with-zip.json" metrics.cpu.sysbench_eps)" == 5123.45 ]] || exit 1
+  [[ "$(jget "$scratch/with-zip.json" artifacts.workdir)" == null ]] || exit 1
+  [[ "$(jget "$scratch/with-zip.json" artifacts.archive)" == "$zip_cwd/report.zip" && -f "$zip_cwd/report.zip" ]] || exit 1
+  grep -qF '"summary.png"' "$scratch/with-zip.json" && grep -qF '"sysbench.png"' "$scratch/with-zip.json" || exit 1
+
+  # Проверка экранирования спецсимволов (кавычки, бэкслеш, таб) в JSON.
+  OUT="$scratch/esc-out"
+  mkdir -p "$OUT" || exit 1
+  SYSINFO_FILE="$OUT/sysinfo.txt"
+  printf '  Hostname : host"name\\1\tbox\n' > "$SYSINFO_FILE"
+  SELECTED=(sysbench)
+  TEST_STATUSES=([sysbench]=OK)
+  TESTS_OK=1; TESTS_ELAPSED=1
+  write_verdict json > "$scratch/esc.json" || exit 1
+  [[ "$(jget "$scratch/esc.json" system.hostname)" == $'host"name\\1\tbox' ]]
+) || die "Некорректный JSON-вывод (--json / --json-out)."
 
 SUDO="" # Следующие проверки используют функции-заглушки вместо системных команд.
 BBR_CONF="$scratch/bbr.conf"

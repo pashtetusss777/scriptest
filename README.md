@@ -38,11 +38,16 @@ In the menu, enter test numbers separated by commas (e.g. `1,10,12`) or choose a
 
 In a terminal, `scriptest` offers to enable BBR + Cake once before the first run if BBR is inactive. Press `Enter` to keep your current settings. Without a terminal, the prompt is skipped.
 
-Non-interactive run example:
+Non-interactive & JSON automation examples:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pashtetusss777/scriptest/main/scriptest.sh -o scriptest.sh
-bash scriptest.sh --quick --hide-ip </dev/null
+
+# Pure JSON to stdout (logs go to stderr, no prompts, no PNG/ZIP, no leftover temp dir)
+bash scriptest.sh --quick --json --hide-ip | jq '.verdict.overall, .metrics.net'
+
+# Non-interactive run with PNG/ZIP report + JSON file
+bash scriptest.sh --quick --non-interactive --json-out report.json
 ```
 
 ## Output & Screenshots
@@ -94,6 +99,9 @@ Live test output streams directly to your terminal with a running timer. When sc
 | `-l`, `--list` | Print all test IDs and exit |
 | `-t`, `--theme dark\|light` | Screenshot theme (`dark` by default) |
 | `--hide-ip`, `--anon` | Mask public IPv4/IPv6 addresses in banner, logs, and PNGs |
+| `--non-interactive`, `--batch` | Never open the menu, clear screen, or prompt for BBR / sudo passwords |
+| `--json` | Emit pure JSON report to `stdout` (progress goes to `stderr`, implies `--non-interactive --no-png --no-zip`) |
+| `--json-out <file>` | Write the JSON report to `<file>` (pass `-` for `stdout`, same as `--json`) |
 | `--no-png` | Save `.txt` logs and `summary.md` only (no PNG/ZIP) |
 | `--no-zip` | Keep PNGs in the output directory without creating a ZIP |
 | `--workdir <dir>` | Custom empty directory for report output |
@@ -168,11 +176,16 @@ bash <(curl -sL https://raw.githubusercontent.com/pashtetusss777/scriptest/main/
 
 Тест №14 (`--only disk`) через `fio` измеряет последовательное чтение и запись блоками по 1 МиБ и случайные операции по 4 КиБ (50% чтения, 50% записи, глубина очереди 32). Он создаёт временный файл на 256 МиБ в папке отчёта, проверяет наличие 512 МиБ свободного места и сохраняет результаты в `disk.png` и сводке. Для выбора диска укажите `--workdir` на нужной файловой системе. Пропустить проверку в Telegram-наборе можно через `--skip disk`. В наборе `a` диск по-прежнему проверяет YABS.
 
-Пример запуска без меню и вопросов:
+Примеры запуска для автоматизации и JSON-вывода:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pashtetusss777/scriptest/main/scriptest.sh -o scriptest.sh
-bash scriptest.sh --quick --hide-ip </dev/null
+
+# Чистый JSON в stdout (логи в stderr, без вопросов, PNG/ZIP и временных папок)
+bash scriptest.sh --quick --json --hide-ip | jq '.verdict.overall, .metrics.net'
+
+# Неинтерактивный прогон со скриншотами и сохранением JSON в файл
+bash scriptest.sh --quick --non-interactive --json-out report.json
 ```
 
 ### Результаты
